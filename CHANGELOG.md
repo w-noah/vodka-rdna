@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.1 — DualSense PS5 Parity 1.3 全量移植，手柄扬声器与触觉修复
+
+- **DualSense 支持整包换成 `Chris346logo/dualsense-ps5-parity` 1.3**：`gameinput/dualsense/`（haptics、speaker、trigger、notch、limiter、rumble、vehicle、watch）按原版逐字节放入，`sdl.rs` 换成 parity 版，手柄由 SDL 独占并并行发送 `SDL_SendGamepadEffect`。
+- **手柄扬声器**：接上 PS5 的 `Pad` 混音组与 selector 6，电话、来电、警用电台走 DualSense 扬声器。
+- **触觉**：读游戏侧 `Haptics_PS5_Gain`（+20 dB，PC 为 +14 dB），播放端不再叠加 `DEFAULT_GAIN_DB`，并加 1.3 kHz Kaiser 窗 sinc 低通（385 抽头，48 kHz），消除持续嗡嗡的乱震。
+- **扳机与灯条**：直接读 pad class apply 的 PS5 效果对象，自适应扳机、R2 notch、灯条与 PS5 逐字节一致；自适应限速与车辆引擎触觉照常。
+- **启动器**：更新源改为本 fork 的 Releases（`vodka-rdna-win64.zip` + `SHA256SUMS.txt`），`v*` 标签自动构建并发布。
+- **注意**：本版起启动器设置页的「自适应扳机 / 扳机强度 / 灯条 / 触觉反馈」四个开关与 F10「手柄触觉强度」不再生效（由 parity 接管），触摸板手势只剩「点击 = 地图」。
+
 ## 1.4.0 — RX 9000 hang fix, safe AMD Fast-FP recovery, launcher bindings fix, even pacing, and Chinese F10 menu
 
 - **RX 9000 (RDNA 4) no longer hangs on the first world frame (#76)**: full fast float math (`FAST_FP` `0x1f`, `FAST_MUL_LEGACY`) stays on by default on RX 9070 XT / 9070 / 9060 XT (Navi 48 `0x7550`–`0x755F`, Navi 44 `0x7590`–`0x759F`), fixing the `Gather_Classified_0` (`c7feccae4e01e454`, `0x887A0006`) hang (#65, #56, #60, #61, #67, #70–#73) and dark squares on sky edges (#58). `LARP_AMD_FAST_FP=1` forces full fast math on any AMD card; `LARP_AMD_FAST_FP=0` forces NaN/Inf-safe math on any AMD card, RDNA 4 included.
