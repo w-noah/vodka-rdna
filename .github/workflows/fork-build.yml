@@ -46,6 +46,10 @@ jobs:
         with:
           workspaces: '. -> target'
 
+      - name: 看环境里的 CARGO_* 变量
+        shell: pwsh
+        run: |
+          Get-ChildItem env: | Where-Object { $_.Name -like 'CARGO_*' } | ForEach-Object { Write-Host ("[{0}] len={1}" -f $_.Name, ([string]$_.Value).Length) }
       - name: 编译并打包
         shell: pwsh
         # runner 上带着 CARGO_PROFILE_RELEASE_CODEGEN_UNITS= 这类空值，
