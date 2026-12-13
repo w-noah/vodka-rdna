@@ -143,6 +143,10 @@ pub(super) fn setting(key: &str) -> Option<(&'static str, &'static str)> {
             "车流密度",
             "实时缩放道路与停放车辆生成密度 (0% 至 150%)，可降低 CPU 模拟与渲染负载 (1.0.2.1)。",
         ),
+        "controller_haptics_gain" => (
+            "手柄触觉强度",
+            "DualSense 马达在游戏原有力度之上再加的增益 (dB)。PS5 版本身已由游戏侧加 +20 dB；觉得一直发麻就往负值调，太弱则往正值调。仅 USB 连接有效。",
+        ),
         "scaling_mode" => (
             "游戏原生渲染比例",
             "游戏自身渲染分辨率占输出尺寸的比例；开启 DLSS 或 FSR 时由超分接管。",

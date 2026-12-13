@@ -78,6 +78,9 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
+    /// How much the controller's actuators get on top of the title's own level,
+    /// in dB (`larp_hle` `gameinput::haptics` `set_gain_db`): -24 to +24.
+    HapticsGain,
 }
 
 impl Target {
@@ -103,6 +106,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::HapticsGain => Some("+0 dB"),
         }
     }
 
@@ -127,7 +131,8 @@ impl Target {
             | Target::DisplayMode
             | Target::Hdr
             | Target::CrowdDensity
-            | Target::TrafficDensity => false,
+            | Target::TrafficDensity
+            | Target::HapticsGain => false,
         }
     }
 }
@@ -318,6 +323,19 @@ const DRAW_SCALE: &[Choice] = &[
     c("100%", 1.0),
     c("125%", 1.25),
     c("150%", 1.50),
+];
+/// The DualSense actuators' extra gain, in dB (the PS5 build's own setting is
+/// +20 dB; this rides on top of it).
+const HAPTICS_GAIN: &[Choice] = &[
+    c("-24 dB", -24.0),
+    c("-18 dB", -18.0),
+    c("-12 dB", -12.0),
+    c("-6 dB", -6.0),
+    c("+0 dB", 0.0),
+    c("+6 dB", 6.0),
+    c("+12 dB", 12.0),
+    c("+18 dB", 18.0),
+    c("+24 dB", 24.0),
 ];
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
@@ -643,6 +661,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: DENSITY_SCALE,
         when: When::Now,
         env: Some("LARP_TRAFFIC_DENSITY"),
+    },
+    Setting {
+        key: "controller_haptics_gain",
+        page: Page::Untested,
+        label: "Controller haptics gain",
+        about: "Extra gain on the DualSense's actuators on top of the title's own level, in dB (the PS5 build asks for +20 dB by itself).",
+        target: Target::HapticsGain,
+        choices: HAPTICS_GAIN,
+        when: When::Now,
+        env: Some("LARP_HAPTICS_GAIN_DB"),
     },
     Setting {
         key: "scaling_mode",

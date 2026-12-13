@@ -47,6 +47,13 @@ const OUTPUT_PROLOGUE: [u8; 17] = [
 /// group's index (u16, a field of the audio engine object at 0x14aa31d00).
 const MANAGER: usize = 0xa92_4088;
 const PAD_HAPTICS_ID: usize = 0xaa3_6944;
+/// `mov edx, joaat("Haptics_XBOX_Gain")` in the audio settings' registration
+/// (the Xbox build asks the group for 0 dB) and the same instruction with the
+/// PS5 build's `Haptics_PS5_Gain` (+20 dB). The read is pointed at the PS5's,
+/// so the title adds the gain itself, as on a PS5.
+const GAIN_NAME: usize = 0x5ad_0dd4;
+const XBOX_GAIN: [u8; 5] = [0xba, 0x1b, 0x18, 0x13, 0xf6];
+const PS5_GAIN: [u8; 5] = [0xba, 0x79, 0xf1, 0x2a, 0xe4];
 /// In the manager: group count (u32) and the groups (pointer).
 const GROUP_COUNT: usize = 0x14;
 const GROUPS: usize = 0x18;
@@ -461,11 +468,22 @@ pub(super) fn on_playstation_connected() {
 }
 
 /// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
-pub(super) fn set_gain_db(db: f32) {
+pub(crate) fn set_gain_db(db: f32) {
     if let Some(linear) = linear_gain(db) {
         GAIN.store(linear.to_bits(), Ordering::Relaxed);
     }
+}
+
+/// The actuators' gain the player is using, as the F10 row's line.
+pub(crate) fn gain_status() -> String {
+    if !PLAYER_STARTED.load(Ordering::Acquire) {
+        return String::new();
+    }
+    let linear = f32::from_bits(GAIN.load(Ordering::Relaxed));
+    if linear <= 0.0 {
+        return "silent (haptics off)".to_string();
+    }
+    format!("{:+.0} dB", 20.0 * linear.log10())
 }
 
 /// Whether the PadHaptics mixer hook is installed (so live toggling is available).
@@ -646,6 +664,18 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     HOOKED.store(true, Ordering::Release);
+    // The group's gain, as on a PS5: the title's own audio setting adds +20 dB
+    // (`Haptics_PS5_Gain`) where the Xbox build adds 0 dB (`Haptics_XBOX_Gain`).
+    // SAFETY: the title's audio-settings registration, before the title runs.
+    match unsafe { larp_loader::patch(base + GAIN_NAME, &XBOX_GAIN, &PS5_GAIN) } {
+        Ok(()) => tracing::info!(
+            "DualSense: 触觉增益按 PS5 的做法由游戏侧自己加 +20 dB（Haptics_PS5_Gain）"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "DualSense: 游戏侧 +20 dB 增益没改上，触觉会比 PS5 轻（这份构建不是预期的？）"
+        ),
+    }
     // SAFETY: the same image, before the title runs; the speaker's own sites are compared inside.
     match unsafe { super::speaker::install(base) } {
         Ok(()) => tracing::info!(
