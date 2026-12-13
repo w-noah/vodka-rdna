@@ -1009,6 +1009,12 @@ pub(super) fn rumble_report_with_lightbar(
                 r[common + 45] = green;
                 r[common + 46] = blue;
             }
+            // The pad's speaker (LARP_DS_SPEAKER): the volume and output-path
+            // fields while the PS5's `Pad` group plays on it, given back after.
+            let audio = super::speaker::next_report();
+            if audio != super::speaker::Audio::Untouched {
+                super::speaker::set_report(&mut r[common..], audio);
+            }
         }
         Sony::DualShock4 => {
             if let Some([red, green, blue]) = lightbar

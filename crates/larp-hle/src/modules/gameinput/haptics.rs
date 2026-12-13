@@ -184,13 +184,18 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
 }
 
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
-/// `channels` channels, on channels 3 and 4; every other channel is zero.
-fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
+/// `channels` channels, on channels 3 and 4, and `spoken` (the pad's speaker,
+/// mono) on channel 2; every other channel is zero.
+fn interleave(frames: &[[f32; 2]], spoken: &[f32], gain: f32, channels: usize, out: &mut [f32]) {
     out.fill(0.0);
     if channels < 4 {
         return;
     }
-    for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
+    for (i, o) in out.chunks_exact_mut(channels).enumerate() {
+        o[1] = spoken.get(i).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+        let Some(frame) = frames.get(i) else {
+            continue;
+        };
         o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
         o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
     }
@@ -249,6 +254,8 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         unsafe {
             if pad_haptics_group(base) == Some(group) {
                 take(group);
+            } else if super::speaker::is_pad(group) {
+                super::speaker::take(group);
             }
         }
     }
@@ -540,6 +547,13 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     HOOKED.store(true, Ordering::Release);
+    // SAFETY: the same image, before the title runs; the speaker's own sites are compared inside.
+    match unsafe { super::speaker::install(base) } {
+        Ok(()) => tracing::info!(
+            "DualSense: 扬声器：手机、通话、电台会同时从手柄扬声器和电视出来（LARP_DS_SPEAKER=0 关掉）"
+        ),
+        Err(reason) => tracing::info!(reason, "DualSense: 扬声器没接上，声音留在电视上"),
+    }
     if setting == HapticsSetting::ForceOn || super::playstation::present() {
         start_player();
     } else {
@@ -745,13 +759,15 @@ mod player {
                 rate,
                 bits,
                 buffer = size,
-                "haptics: playing on the controller's channels 3 and 4"
+                "haptics: playing on the controller's channels 3 and 4 (the pad's speaker, channel 2, when it has one)"
             );
+            super::super::speaker::route(true);
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
+            let mut spoken = vec![0f32; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
-            let (mut played, mut starved) = (0u64, 0u64);
+            let (mut played, mut starved, mut spoken_played) = (0u64, 0u64, 0u64);
             while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
                 if STOPPING.load(Ordering::Acquire) {
@@ -782,8 +798,9 @@ mod player {
                 if got > 0 {
                     let data = render.GetBuffer(got as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    let said = super::super::speaker::fill(&mut spoken[..got]);
                     let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
+                    interleave(&frames[..got], &spoken[..got], gain, channels, out);
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -794,6 +811,7 @@ mod player {
                     }
                     render.ReleaseBuffer(got as u32, 0)?;
                     played += got as u64;
+                    spoken_played += said as u64;
                 } else if padding == 0 {
                     starved += 1;
                 }
@@ -805,14 +823,19 @@ mod player {
                         peak_db = 20.0 * stats.2.max(1e-9).log10(),
                         played_per_s = played as f32 / secs,
                         starved,
+                        speaker_queued = super::super::speaker::queued(),
+                        speaker_taken = super::super::speaker::taken(),
+                        speaker_played_per_s = spoken_played as f32 / secs,
                         "haptics: levels"
                     );
                     logged = Instant::now();
                     played = 0;
                     starved = 0;
+                    spoken_played = 0;
                 }
             }
             let _ = client.Stop();
+            super::super::speaker::route(false);
             Ok(())
         }
     }
@@ -861,11 +884,11 @@ mod tests {
     #[test]
     fn interleaves_on_channels_3_and_4() {
         let mut out = [9.0f32; 8];
-        interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, 4, &mut out);
-        assert_eq!(out, [0.0, 0.0, 0.2, -0.4, 0.0, 0.0, 1.0, 1.0]);
+        interleave(&[[0.1, -0.2], [0.5, 0.9]], &[0.25, -0.5], 2.0, 4, &mut out);
+        assert_eq!(out, [0.0, 0.25, 0.2, -0.4, 0.0, -0.5, 1.0, 1.0]);
         // Fewer than 4 channels: nothing is played.
         let mut out = [9.0f32; 4];
-        interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 2, &mut out);
+        interleave(&[[0.1, 0.2], [0.3, 0.4]], &[0.5, 0.5], 1.0, 2, &mut out);
         assert_eq!(out, [0.0; 4]);
     }
 
