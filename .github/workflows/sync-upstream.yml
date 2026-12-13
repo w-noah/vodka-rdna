@@ -9,6 +9,12 @@ on:
   schedule:
     - cron: '23 4 * * *'   # 每天一次，UTC 04:23（北京时间 12:23）
   workflow_dispatch:
+  push:
+    # 只在这个文件本身被改时跑一次，用来验收同步逻辑；日常靠上面两条
+    paths:
+      - '.github/workflows/sync-upstream.yml'
+    branches:
+      - dualsense-parity
 
 permissions:
   contents: write
