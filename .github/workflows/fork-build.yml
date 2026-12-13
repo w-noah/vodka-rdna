@@ -46,19 +46,13 @@ jobs:
         with:
           workspaces: '. -> target'
 
-      - name: 看环境里的 CARGO_* 变量
-        shell: pwsh
-        run: |
-          Get-ChildItem env: | Where-Object { $_.Name -like 'CARGO_*' } | ForEach-Object { Write-Host ("[{0}] len={1}" -f $_.Name, ([string]$_.Value).Length) }
+
       - name: 编译并打包
-        shell: pwsh
-        # runner 上带着 CARGO_PROFILE_RELEASE_CODEGEN_UNITS= 这类空值，
-        # build-release.ps1 还原环境变量时会原样塞回 cargo，cargo 解析空整数直接报错。
-        # 清变量必须跟构建在同一进程里，拆成两步没用（每步都是新进程）。
-        run: |
-          Get-ChildItem env: | Where-Object { $_.Name -like 'CARGO_*' -and [string]::IsNullOrWhiteSpace($_.Value) } |
-            ForEach-Object { Remove-Item -LiteralPath ("env:" + $_.Name) -ErrorAction SilentlyContinue }
-          ./scripts/build-release.ps1 -SkipInstaller
+        # 必须用 Windows PowerShell 5.1：脚本里 Invoke-Build 还原环境变量时调
+        # [Environment]::SetEnvironmentVariable(name, $null)，5.1 会删掉这个变量，
+        # pwsh 7 却会写成空字符串，cargo 解析 CARGO_PROFILE_RELEASE_CODEGEN_UNITS= 直接报错。
+        shell: powershell
+        run: ./scripts/build-release.ps1 -SkipInstaller
 
       - name: 列出产物
         shell: pwsh
