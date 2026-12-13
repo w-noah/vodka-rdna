@@ -572,9 +572,61 @@ mod sampler {
 
     /// A row of a label at the left and its value at the right.
     fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
+        let label = translated(label);
         Row {
             band: Band::Plain,
             spans: vec![span(0, label, Tone::Dim), right(value, tone)],
+        }
+    }
+
+    /// Whether the panel is drawn in Chinese: the launcher's overlay language
+    /// (`LARP_OVERLAY_LANG`), else the game's own language variable, as the
+    /// F10 menu does.
+    fn zh() -> bool {
+        static ZH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ZH.get_or_init(|| {
+            for key in ["LARP_OVERLAY_LANG", "LARP_GAME_LANGUAGE"] {
+                if let Ok(value) = std::env::var(key) {
+                    let value = value.trim();
+                    if !value.is_empty() && !value.eq_ignore_ascii_case("auto") {
+                        return value.to_ascii_lowercase().starts_with("zh");
+                    }
+                }
+            }
+            false
+        })
+    }
+
+    /// The panel's words in Chinese, when [`zh`] asks for it; the English
+    /// ones it was given otherwise.
+    fn translated(text: &str) -> &str {
+        if !zh() {
+            return text;
+        }
+        match text {
+            "1% low" => "1% 低帧",
+            "0.1% low" => "0.1% 低帧",
+            "longest" => "最长帧",
+            "pipelines" => "管线",
+            "compiling" => "编译中",
+            "busiest thread" => "最忙线程",
+            "GPU" => "显卡",
+            "CPU" => "处理器",
+            "VRAM" => "显存",
+            "RAM" => "内存",
+            "shared" => "共享显存",
+            "frame warp" => "帧扭曲",
+            "warp gpu" => "扭曲耗时",
+            "input age" => "输入延迟",
+            "heaps' free space" => "各堆剩余",
+            "the smaller ones" => "较小项",
+            "named by no pool" => "未归池",
+            "made above" => "以上已建",
+            "calibrating" => "校准中",
+            "Reflex 2 ready" => "Reflex 2 就绪",
+            "no latewarp DLL" => "无 latewarp DLL",
+            "off" => "关",
+            _ => text,
         }
     }
 
