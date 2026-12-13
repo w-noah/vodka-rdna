@@ -222,6 +222,7 @@ pub(super) fn enabled() -> bool {
 fn sync_active_hooks() {
     let active = enabled();
     larp_loader::vehicle_notch::set_active(active);
+    larp_loader::vehicle_limiter::set_active(active);
     larp_loader::ps5_rumble::set_active(active);
 }
 
@@ -642,6 +643,7 @@ pub(super) fn install_hook() {
     // code is not running yet.
     unsafe {
         larp_loader::vehicle_notch::install(base, size, log, active);
+        larp_loader::vehicle_limiter::install(base, size, active);
         larp_loader::ps5_rumble::install(base, size, active);
     }
 }
