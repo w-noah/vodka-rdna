@@ -5,6 +5,7 @@ name: build
 # 这里用 windows-latest 自带的 Windows SDK（DXC）和 pnpm，跳过 NSIS 安装包。
 on:
   workflow_dispatch:
+  workflow_call:
   push:
     branches:
       - dualsense-parity

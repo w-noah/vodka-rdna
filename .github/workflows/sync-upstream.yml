@@ -1,0 +1,104 @@
+name: sync-upstream
+
+# 上游一动就跟着动：
+#   1. VGLALALA/vodka-rdna 的 main 有新提交 → 合进 dualsense-parity，能干净合上就立刻重编一版；
+#      合不上（上游改到了我们插钩子的那几个文件）就红一次，等人来看，绝不硬塞。
+#   2. Chris346logo/dualsense-ps5-parity 有新提交 → 开 issue 提醒，那份补丁得手工再对一遍，
+#      不能自动合（它针对的是另一套代码结构）。
+on:
+  schedule:
+    - cron: '23 4 * * *'   # 每天一次，UTC 04:23（北京时间 12:23）
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dualsense-parity
+          fetch-depth: 0
+
+      - name: 把上游 main 合进来
+        id: merge
+        run: |
+          set -e
+          git config user.name "w-noah"
+          git config user.email "w-noah@users.noreply.github.com"
+          git remote add upstream https://github.com/VGLALALA/vodka-rdna.git
+          git fetch --no-tags upstream main
+          sha=$(git rev-parse --short upstream/main)
+          echo "upstream=$sha" >> "$GITHUB_OUTPUT"
+          behind=$(git rev-list --count HEAD..upstream/main)
+          echo "落后上游 $behind 个提交（$sha）"
+          if [ "$behind" -eq 0 ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git merge --no-edit upstream/main; then
+            git merge --abort || true
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "::error::上游 $sha 和我们的补丁冲突了：钩子的代码位置大概变了，得手工对"
+            exit 1
+          fi
+          git push origin HEAD:dualsense-parity
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "已合并上游 $sha"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true'
+    uses: ./.github/workflows/fork-build.yml
+
+  watch-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 看手柄补丁仓库有没有新提交
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const repo = 'Chris346logo/dualsense-ps5-parity';
+            const { data: commit } = await github.rest.repos.getCommit({
+              owner: 'Chris346logo', repo: 'dualsense-ps5-parity', ref: 'main',
+            });
+            const sha = commit.sha.slice(0, 7);
+            const title = '手柄补丁上游（dualsense-ps5-parity）有新提交';
+            const { data: open } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo,
+              state: 'open', labels: 'upstream-parity',
+            });
+            const body = [
+              `上游 \`${repo}\` 的 main 现在在 \`${sha}\`。`,
+              '',
+              `提交：${commit.commit.message.split('\n')[0]}`,
+              `${commit.html_url}`,
+              '',
+              '这份补丁不能自动合（它针对的是另一套代码结构），要人工对一遍：',
+              '`G:\\Doubao\\temp\\vodka\\ds-parity\\source-files\\crates\\larp-hle\\src\\modules\\gameinput\\dualsense\\`',
+              '对完之后把改动推到 `dualsense-parity`，CI 会重新出包。',
+            ].join('\n');
+            if (open.length) {
+              const issue = open[0];
+              if (issue.body && issue.body.includes(sha)) {
+                core.info(`#${issue.number} 已经记着 ${sha} 了`);
+                return;
+              }
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: issue.number, body,
+              });
+              core.info(`在 #${issue.number} 里补了一条 ${sha}`);
+              return;
+            }
+            const created = await github.rest.issues.create({
+              owner: context.repo.owner, repo: context.repo.repo,
+              title, body, labels: ['upstream-parity'],
+            });
+            core.info(`开了 #${created.data.number}（${sha}）`);
