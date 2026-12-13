@@ -34,7 +34,7 @@ use crate::{HleExport, HleModule};
 pub(crate) mod menumouse;
 pub mod mnk;
 pub mod playstation;
-mod haptics;
+pub(crate) mod haptics;
 mod ps5_trigger;
 mod speaker;
 mod touchpad;
