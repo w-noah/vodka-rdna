@@ -37,6 +37,8 @@ pub mod playstation;
 pub(crate) mod haptics;
 mod ps5_trigger;
 mod speaker;
+// DualSense PS5 Parity 1.3（Chris346logo/dualsense-ps5-parity）原样搬入的模块。
+pub(crate) mod dualsense;
 mod touchpad;
 pub(crate) use mnk::aim_settings;
 
@@ -191,11 +193,24 @@ pub fn xinput_connected() -> bool {
 /// dynamic light bar and USB PadHaptics hooks (ported from larpcity/larp
 /// #1525/#1380/#1672). Call once the title is mapped, before it runs.
 pub fn install_dualsense_triggers() {
+    // Full DualSense PS5 Parity: SDL owns the pad (`sdl`) and `dualsense`
+    // writes its triggers, light bar, motors, haptics and speaker. The HID
+    // reader (`playstation`) no longer installs its own hooks; it still
+    // reads nothing while SDL has the pad open.
+    #[cfg(not(windows))]
+    {}
+}
+
+/// Full DualSense PS5 Parity 1.3 (`dualsense`): trigger effects and light
+/// bar, the R2 notch, the adaptive speed limiter, PS5 motor levels, haptics
+/// at the PS5's gain and band limit, the pad's speaker, and the car's engine
+/// haptics. Requires SDL to own the pad (`sdl`). Call once the title is
+/// mapped, before it runs.
+pub fn install_dualsense_audio(blake3_hex: &str, base: usize) {
     #[cfg(windows)]
-    {
-        playstation::install_hook();
-        haptics::install();
-    }
+    dualsense::install(blake3_hex, base);
+    #[cfg(not(windows))]
+    let _ = (blake3_hex, base);
 }
 
 /// Stops rumble and releases DualSense adaptive triggers on all open
@@ -216,7 +231,7 @@ pub fn stop_playstation_rumble() -> bool {
 pub fn shutdown() {
     #[cfg(windows)]
     {
-        haptics::stop();
+        dualsense::release();
         playstation::stop_rumble();
     }
 }

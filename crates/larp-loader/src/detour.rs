@@ -316,6 +316,32 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
     Ok(())
 }
 
+/// Writes a jump to `hook` over the six bytes `old` at `target`, which are a
+/// `jcc rel32` whose displacement lands back on the next instruction (a jcc to
+/// nothing, the shape of a patch that means to be rewritten). The jump is the
+/// same condition, to `hook` within 2 GiB of `target`. On an error the code is
+/// as it was.
+///
+/// # Safety
+/// `target` is mapped code whose bytes `old` are as described, and no thread
+/// is executing them.
+pub unsafe fn jump_site(target: usize, old: &[u8; 6], hook: usize) -> Result<(), DetourError> {
+    if old[0] != 0x0F || old[1] & 0xF0 != 0x80 {
+        return Err(DetourError::OtherCode(target));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, 6) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    // The displacement counts from the end of the six bytes, as `reach`'s
+    // from the end of five bytes at `target + 1`.
+    let to = reach(target + 1, hook)?;
+    let mut new = *old;
+    new[2..].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }
+}
+
 /// Puts `stub` (position-independent code that ends in `ret` and leaves
 /// every register the title's code at `target` still needs) in a page of
 /// ours near `target` and writes a call to it over the instructions `old`

@@ -16,9 +16,10 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
-// vodka-rdna: updates come from this fork's own releases only, never from
-// skuza-oss/vodka or its mirror, whose builds do not run on AMD cards.
-pub const REPO: &str = "VGLALALA/vodka-rdna";
+// 更新源：本项目的 fork。VGLALALA/vodka-rdna 我们无权发布 Release，
+// 而这块补丁（DualSense PS5 Parity）的构建只在本 fork 的 Releases 里，
+// 资产名沿用 vodka-rdna-win64.zip + SHA256SUMS.txt。
+pub const REPO: &str = "w-noah/vodka-rdna";
 
 /// Where releases are published. GitHub is asked first; the mirror on
 /// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
