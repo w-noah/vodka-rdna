@@ -76,10 +76,6 @@ jobs:
             });
             const sha = commit.sha.slice(0, 7);
             const title = '手柄补丁上游（dualsense-ps5-parity）有新提交';
-            const { data: open } = await github.rest.issues.listForRepo({
-              owner: context.repo.owner, repo: context.repo.repo,
-              state: 'open', labels: 'upstream-parity',
-            });
             const body = [
               `上游 \`${repo}\` 的 main 现在在 \`${sha}\`。`,
               '',
@@ -90,21 +86,30 @@ jobs:
               '`G:\\Doubao\\temp\\vodka\\ds-parity\\source-files\\crates\\larp-hle\\src\\modules\\gameinput\\dualsense\\`',
               '对完之后把改动推到 `dualsense-parity`，CI 会重新出包。',
             ].join('\n');
-            if (open.length) {
-              const issue = open[0];
-              if (issue.body && issue.body.includes(sha)) {
-                core.info(`#${issue.number} 已经记着 ${sha} 了`);
+            const note = (msg) => core.notice(msg);
+            try {
+              const { data: open } = await github.rest.issues.listForRepo({
+                owner: context.repo.owner, repo: context.repo.repo,
+                state: 'open', per_page: 100,
+              });
+              const issue = open.find((i) => i.title === title);
+              if (issue) {
+                if ((issue.body || '').includes(sha)) {
+                  note(`#${issue.number} 已经记着 ${sha} 了`);
+                  return;
+                }
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: issue.number, body,
+                });
+                note(`在 #${issue.number} 里补了一条 ${sha}`);
                 return;
               }
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo,
-                issue_number: issue.number, body,
+              const created = await github.rest.issues.create({
+                owner: context.repo.owner, repo: context.repo.repo, title, body,
               });
-              core.info(`在 #${issue.number} 里补了一条 ${sha}`);
-              return;
+              note(`开了 #${created.data.number}（${sha}）`);
+            } catch (e) {
+              // fork 里关了 issue 也不该让同步任务背红：只要把情况喊出来就行。
+              core.warning(`开不了 issue（${e.message}）：上游 ${repo} 现在在 ${sha}`);
             }
-            const created = await github.rest.issues.create({
-              owner: context.repo.owner, repo: context.repo.repo,
-              title, body, labels: ['upstream-parity'],
-            });
-            core.info(`开了 #${created.data.number}（${sha}）`);
