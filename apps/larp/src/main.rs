@@ -265,8 +265,12 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Mods load before the title is mapped and started, as LarpCity's do.
+            // Reserve a low-4GiB VA guard before mods, D3D12, drivers, or
+            // shader caches can fragment the 32-bit address space needed by
+            // the title's `ADDRESS_32BIT` graphics pools.
             if execute {
+                larp_hle::modules::xmem::reserve_low_4gb();
+                // Mods load before the title is mapped and started, as LarpCity's do.
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }

@@ -37,6 +37,74 @@ const MIB: usize = 1 << 20;
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+/// Early low-4GiB VA reservation held until the title's first `ADDRESS_32BIT`
+/// allocation needs it (so warm-start driver/cache mappings cannot exhaust
+/// the low 4 GiB before `grcDevice::InitClass` runs). Zero commit charge.
+static LOW_GUARD: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// Reserves a contiguous VA guard region below 4 GiB (`MEM_RESERVE`,
+/// `PAGE_NOACCESS`, zero commit charge) before D3D12 / drivers / shader caches
+/// load. Released automatically if a 32-bit `XMemVirtualAlloc` request fails.
+pub fn reserve_low_4gb() {
+    let mut guard = LOW_GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_some() {
+        return;
+    }
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: std::ptr::null_mut(),
+        HighestEndingAddress: u32::MAX as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    for size in [512 * MIB, 256 * MIB, 128 * MIB, 64 * MIB] {
+        // SAFETY: reserving an unmapped `PAGE_NOACCESS` VA range below 4 GiB;
+        // `parameter` points at `requirements`, which outlives the call.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                size,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+                &mut parameter,
+                1,
+            )
+        };
+        if !at.is_null() {
+            *guard = Some((at as usize, size));
+            tracing::info!(
+                at = format_args!("{at:p}"),
+                size_mb = size >> 20,
+                "xmem: reserved low-4GiB virtual address guard for 32-bit title pools"
+            );
+            return;
+        }
+    }
+    tracing::warn!(
+        error = %std::io::Error::last_os_error(),
+        "xmem: could not reserve low-4GiB virtual address guard"
+    );
+}
+
+/// Releases the early low-4GiB VA guard if held; returns whether one was held.
+pub fn release_low_4gb() -> bool {
+    let held = LOW_GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let Some((at, size)) = held else {
+        return false;
+    };
+    // SAFETY: `at` was reserved by `reserve_low_4gb` with `MEM_RESERVE`.
+    let freed = unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    tracing::info!(
+        at = format_args!("{:#x}", at),
+        size_mb = size >> 20,
+        freed = freed != 0,
+        "xmem: released low-4GiB virtual address guard for 32-bit title allocation"
+    );
+    freed != 0
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -136,7 +204,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let mut at = unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -151,7 +219,32 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
-    if base.is_null() {
+    // If a 32-bit-constrained reservation failed, release our early low-4GiB
+    // guard and retry once before failing back to the title.
+    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low_4gb() {
+        // SAFETY: same validated arguments and live `parameter`/`requirements`.
+        at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                &mut parameter,
+                1,
+            )
+        };
+    }
+    if at.is_null() {
+        tracing::warn!(
+            base = format_args!("{base:p}"),
+            size,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            error = %std::io::Error::last_os_error(),
+            "XMemVirtualAlloc: allocation failed"
+        );
+    } else if base.is_null() {
         tracing::debug!(
             size,
             kind = format_args!("{kind:#x}"),
@@ -1622,5 +1715,16 @@ mod placeholder_tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    #[test]
+    fn low_4gb_guard_reserves_below_4gib_and_releases_cleanly() {
+        reserve_low_4gb();
+        let held = *LOW_GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (at, size) = held.expect("expected low-4GiB guard reservation to succeed");
+        assert!(at > 0 && size >= 64 * MIB);
+        assert!(at.checked_add(size).is_some_and(|end| end <= (u32::MAX as usize) + 1));
+        assert!(release_low_4gb());
+        assert!(!release_low_4gb());
     }
 }
