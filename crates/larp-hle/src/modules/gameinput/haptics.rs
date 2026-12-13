@@ -65,7 +65,7 @@ const RATE: u32 = 48_000;
 const RING: usize = 4096;
 /// Most frames kept waiting for the player (~43 ms).
 const BACKLOG: usize = 2048;
-const DEFAULT_GAIN_DB: f32 = 8.0;
+const DEFAULT_GAIN_DB: f32 = 0.0;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
@@ -471,10 +471,20 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
+    // The pad's speaker plays through this same player (its audio goes on the
+    // endpoint's channel 2), so with haptics off the player still runs for it
+    // and the actuators are held at silence by a zero gain.
+    let mut actuators = true;
     match setting {
         HapticsSetting::Off => {
-            tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
-            return;
+            if !super::speaker::enabled() {
+                tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
+                return;
+            }
+            actuators = false;
+            tracing::info!(
+                "DualSense: 触觉反馈关着（LARP_DS_HAPTICS=0），只跑手柄扬声器，马达不出声"
+            );
         }
         HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
             tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
@@ -523,7 +533,12 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             back.len(),
         );
     }
-    GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
+    let gain = if actuators {
+        gain_from_env()
+    } else {
+        0.0
+    };
+    GAIN.store(gain.to_bits(), Ordering::Relaxed);
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
     let mut patch = [0x90u8; OUTPUT_PROLOGUE.len()];

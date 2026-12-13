@@ -531,7 +531,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Pause Menu": "暂停菜单",
   "PC Keys": "PC 键位",
   "Performance Overlay": "性能监控面板",
-  "Plays the game's PS5 haptic effects on the controller's actuators. USB cable only; the controller speaker stays silent.": "在手柄上播放游戏原有的 PS5 触觉反馈。仅支持 USB 连接，手柄扬声器不会发声。",
+  "Plays the game's PS5 haptic effects on the controller's actuators. USB cable only; the controller speaker stays silent.": "在手柄上播放游戏原有的 PS5 触觉反馈（USB 连接）。关掉后马达不再乱震，手柄扬声器照常发声。",
   "Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).": "控制超分辨率处理后的锐化强度。DLSS 支持 AMD RCAS/CAS（兼容 HDR），FSR 使用内置 RCAS。",
   "Preset L · Performance (INT8 2:4)": "预设 L · 性能（INT8 2:4）",
   "Preset L · Precision (INT8)": "预设 L · 精度（INT8）",

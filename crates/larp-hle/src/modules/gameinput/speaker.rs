@@ -106,7 +106,7 @@ fn lock() -> std::sync::MutexGuard<'static, VecDeque<f32>> {
 }
 
 /// `LARP_DS_SPEAKER=0` 时不接扬声器。
-fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     std::env::var("LARP_DS_SPEAKER").map_or(true, |v| v.trim() != "0")
 }
 
