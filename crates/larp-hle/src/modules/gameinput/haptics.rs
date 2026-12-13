@@ -32,6 +32,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
+use std::sync::LazyLock;
 use std::sync::Mutex;
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
@@ -199,6 +200,89 @@ fn interleave(frames: &[[f32; 2]], spoken: &[f32], gain: f32, channels: usize, o
         o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
         o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
     }
+}
+
+/// Filter length: a Kaiser-windowed sinc (beta 5) cut at 1.3 kHz, 385 taps
+/// at 48 kHz (4 ms delay). Flat to 1.1 kHz (-1.2 dB at 1.2 kHz), and at least
+/// 53 dB down from 1.5 kHz on, where the pad's 3 kHz sampling would fold it.
+const TAPS: usize = 385;
+const CUTOFF_HZ: f64 = 1300.0;
+const BETA: f64 = 5.0;
+
+static FILTER: LazyLock<[f32; TAPS]> = LazyLock::new(|| {
+    // The zeroth-order modified Bessel function of the first kind.
+    let i0 = |x: f64| {
+        let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
+        while term > 1e-12 * sum {
+            term *= (x / (2.0 * k)).powi(2);
+            sum += term;
+            k += 1.0;
+        }
+        sum
+    };
+    let middle = (TAPS - 1) as f64 / 2.0;
+    let cut = 2.0 * CUTOFF_HZ / f64::from(RATE);
+    let taps: Vec<f64> = (0..TAPS)
+        .map(|n| {
+            let m = n as f64 - middle;
+            let sinc = if m == 0.0 {
+                1.0
+            } else {
+                (std::f64::consts::PI * cut * m).sin() / (std::f64::consts::PI * cut * m)
+            };
+            let r = m / middle;
+            sinc * i0(BETA * (1.0 - r * r).sqrt()) / i0(BETA)
+        })
+        .collect();
+    let sum: f64 = taps.iter().sum();
+    std::array::from_fn(|n| (taps[n] / sum) as f32)
+});
+
+/// One stream's way to the pad: per channel, clamped to -1..1 and low-passed
+/// below what the pad's 3 kHz sampling can hold. Without this, everything
+/// above 1.5 kHz folds back into the actuators and the pad buzzes on content
+/// that should not rumble at all.
+struct Band {
+    /// Each channel's last [`TAPS`] samples, twice over (a window is then one
+    /// slice, oldest first).
+    history: Box<[[f32; 2 * TAPS]; 2]>,
+    at: usize,
+}
+
+impl Band {
+    fn new() -> Band {
+        Band {
+            history: Box::new([[0.0; 2 * TAPS]; 2]),
+            at: 0,
+        }
+    }
+
+    /// The pad's sample for the next stream frame.
+    fn push(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        for (history, x) in self.history.iter_mut().zip(frame) {
+            let x = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 };
+            history[self.at] = x;
+            history[self.at + TAPS] = x;
+        }
+        self.at = (self.at + 1) % TAPS;
+        let at = self.at;
+        self.history
+            .each_ref()
+            .map(|history| dot(&history[at..at + TAPS], &FILTER[..]).clamp(-1.0, 1.0))
+    }
+}
+
+/// `a . b`, in eight lanes (vectorised).
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut lanes = [0f32; 8];
+    let (a8, b8) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = a8.remainder().iter().zip(b8.remainder()).map(|(x, y)| x * y).sum();
+    for (x, y) in a8.zip(b8) {
+        for i in 0..8 {
+            lanes[i] += x[i] * y[i];
+        }
+    }
+    lanes.iter().sum::<f32>() + tail
 }
 
 /// The actuator gain's range in dB, for the variable and the F10 row alike.
@@ -581,7 +665,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{BACKLOG, Band, GAIN, LOG, RATE, STOPPING, interleave, lock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -779,6 +863,7 @@ mod player {
             super::super::speaker::route(true);
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
+            let mut band = Band::new();
             let mut spoken = vec![0f32; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
@@ -800,6 +885,9 @@ mod player {
                     };
                     ring.trim(BACKLOG);
                     let got = ring.pop_into(&mut frames[..want]);
+                    for frame in &mut frames[..got] {
+                        *frame = band.push(*frame);
+                    }
                     let stats = (ring.frames, ring.dropped, ring.peak);
                     if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
                         ring.frames = 0;
