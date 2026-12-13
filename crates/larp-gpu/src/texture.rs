@@ -561,8 +561,81 @@ pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], 
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
             return false;
         }
+        if playstation_picture() {
+            ps5_controller(&layout.desc, p, linear);
+        }
     }
     true
+}
+
+/// The PS5 build's own picture of its controller, for the Controls page: the
+/// 1024 by 512 BC7 texture of `data\ttdb\ui\platform.ttpf` (its second entry),
+/// detiled and zlib-packed. The Xbox build's picture is the same size and
+/// format, so the Xbox one is swapped for this one where it appears.
+const PS5_CONTROLLER: &[u8] = include_bytes!("ps5-controller.bc7.zlib");
+/// The Xbox picture as the title fills it: its FNV-1a over the detiled rows,
+/// and a block of its logo (row 17, column 128) compared first, so other
+/// pictures of that size cost one 16-byte compare.
+const XBOX_CONTROLLER: u64 = 0xb308_c202_39ae_8633;
+const XBOX_LOGO_BLOCK: (usize, [u8; 16]) = (
+    (17 * 256 + 128) * 16,
+    [0x22, 0x00, 0xa1, 0x18, 0x00, 0xa1, 0x18, 0x00, 0xa1, 0x18, 0x00, 0x00, 0x00, 0x00, 0x15, 0x0f],
+);
+
+/// Whether the Controls page shows the PS5's controller: on unless the prompts
+/// are asked to stay on the Xbox's letters (`LARP_PROMPTS=keys`).
+fn playstation_picture() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_PROMPTS") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "keys" | "keyboard" | "letters" | "xbox"
+        ),
+        Err(_) => true,
+    })
+}
+
+/// `linear` (one part, as detiled) becomes the PS5's controller picture when
+/// it is the Xbox one.
+fn ps5_controller(desc: &larp_formats::texture::Desc, part: &Part, linear: &mut [u8]) {
+    const ROW: usize = 256 * 16;
+    const ROWS: usize = 128;
+    let f = part.footprint.Footprint;
+    let one_level = desc.mips <= 1 && desc.depth <= 1 && desc.dimension == larp_formats::texture::Dimension::Tex2d;
+    if !one_level
+        || part.mip != 0
+        || part.slice != 0
+        || (f.Width, f.Height) != (1024, 512)
+        || (desc.element_bytes, desc.block) != (16, 4)
+        || part.rows as usize != ROWS
+    {
+        return;
+    }
+    let pitch = f.RowPitch as usize;
+    if pitch < ROW || linear.len() < pitch * ROWS {
+        return;
+    }
+    let row = |r: usize| &linear[r * pitch..r * pitch + ROW];
+    let (at, block) = XBOX_LOGO_BLOCK;
+    if row(at / ROW)[at % ROW..at % ROW + 16] != block {
+        return;
+    }
+    let hash = (0..ROWS)
+        .flat_map(row)
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    if hash != XBOX_CONTROLLER {
+        return;
+    }
+    let mut picture = vec![0u8; ROW * ROWS];
+    let (out, rc) = zlib_rs::decompress_slice(&mut picture, PS5_CONTROLLER, zlib_rs::InflateConfig::default());
+    if rc != zlib_rs::ReturnCode::Ok || out.len() != ROW * ROWS {
+        once!(?rc, "texture: the PS5 controller picture did not unpack");
+        return;
+    }
+    for (r, from) in picture.chunks_exact(ROW).enumerate() {
+        linear[r * pitch..r * pitch + ROW].copy_from_slice(from);
+    }
+    tracing::info!("texture: the PS5 controller picture in place of the Xbox one");
 }
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
