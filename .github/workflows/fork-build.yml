@@ -46,6 +46,14 @@ jobs:
         with:
           workspaces: '. -> target'
 
+      - name: 清掉空的 CARGO_* 变量
+        # runner 上带着 CARGO_PROFILE_RELEASE_CODEGEN_UNITS= 这类空值，
+        # build-release.ps1 还原环境变量时会原样塞回 cargo，cargo 解析空整数直接报错。
+        shell: pwsh
+        run: |
+          Get-ChildItem env: | Where-Object { $_.Name -like 'CARGO_*' -and [string]::IsNullOrWhiteSpace($_.Value) } |
+            ForEach-Object { Remove-Item -LiteralPath ("env:" + $_.Name) -ErrorAction SilentlyContinue; Write-Host ("removed " + $_.Name) }
+
       - name: 编译并打包
         shell: pwsh
         run: ./scripts/build-release.ps1 -SkipInstaller
