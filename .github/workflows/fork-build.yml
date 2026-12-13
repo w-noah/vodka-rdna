@@ -32,7 +32,9 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          # launcher 的 pnpm-workspace.yaml 只有设置项、没有 packages 字段，
+          # pnpm 9 会直接报 "packages field missing or empty"，10 才允许。
+          version: 10
 
       - uses: actions/setup-node@v4
         with:
