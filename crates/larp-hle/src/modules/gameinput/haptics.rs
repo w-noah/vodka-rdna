@@ -814,6 +814,19 @@ mod player {
                     spoken_played += said as u64;
                 } else if padding == 0 {
                     starved += 1;
+                    // Silence, written rather than left out: an endpoint that
+                    // runs dry makes the pad hold its last actuator value,
+                    // which buzzes on until the next burst of haptics.
+                    let silence = render.GetBuffer(want as u32)?;
+                    let out = &mut mixed[..want * channels];
+                    out.fill(0.0);
+                    if float {
+                        std::ptr::copy_nonoverlapping(out.as_ptr(), silence.cast::<f32>(), out.len());
+                    } else {
+                        let data = std::slice::from_raw_parts_mut(silence.cast::<i16>(), out.len());
+                        data.fill(0);
+                    }
+                    render.ReleaseBuffer(want as u32, 0)?;
                 }
                 if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
                     let secs = logged.elapsed().as_secs_f32();
