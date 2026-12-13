@@ -1,0 +1,62 @@
+name: build
+
+# 本 fork 只做一件事：把 DualSense 那套补丁编成能直接跑的 Windows x64 包。
+# 上游没有 CI，发布脚本 scripts/build-release.ps1 要 DXC + pnpm + NSIS，
+# 这里用 windows-latest 自带的 Windows SDK（DXC）和 pnpm，跳过 NSIS 安装包。
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - dualsense-parity
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 工具链（rust-toolchain.toml 里钉的版本）
+        run: |
+          rustup show
+          rustc --version
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: launcher/pnpm-lock.yaml
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+
+      - name: 编译并打包
+        shell: pwsh
+        run: ./scripts/build-release.ps1 -SkipInstaller
+
+      - name: 列出产物
+        shell: pwsh
+        run: Get-ChildItem dist | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-rdna-ds-win64
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/*.sha256
+          if-no-files-found: error
