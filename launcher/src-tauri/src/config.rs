@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
 };
@@ -71,6 +72,8 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    #[serde(default)]
+    pub custom_env: BTreeMap<String, String>,
 }
 
 impl Default for LaunchOptions {
@@ -107,6 +110,7 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
+            custom_env: BTreeMap::new(),
         }
     }
 }
@@ -358,6 +362,52 @@ impl Config {
                 .is_none_or(|amount| amount <= (u64::MAX >> 30)),
             "DirectStorage cache cap is too large"
         );
+        const RESERVED_ENV_KEYS: &[&str] = &[
+            "PATH",
+            "PATHEXT",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "USERPROFILE",
+            "TEMP",
+            "TMP",
+            "LARP_GAME_DIR",
+            "LARP_DATA_DIR",
+            "LARP_CACHE_DIR",
+            "LARP_SHADER_REPLACE",
+            "LARP_MFG_UNLOCKER",
+            "LARP_DLSS_PATH",
+            "LARP_FSR_PATH",
+            "LARP_XESS_PATH",
+            "LARP_STREAMLINE_DIR",
+            "LARP_MNK_BINDINGS",
+        ];
+        let mut seen_upper = std::collections::HashSet::with_capacity(options.custom_env.len());
+        for (key, value) in &options.custom_env {
+            ensure!(
+                !key.is_empty()
+                    && key.len() <= 128
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "Invalid environment variable name: {key}"
+            );
+            let upper = key.to_ascii_uppercase();
+            ensure!(
+                !RESERVED_ENV_KEYS.contains(&upper.as_str()),
+                "Cannot override managed or system environment variable: {key}"
+            );
+            ensure!(
+                seen_upper.insert(upper),
+                "Duplicate environment variable name (case-insensitive): {key}"
+            );
+            ensure!(
+                !value.contains(['\0', '\r', '\n']),
+                "Invalid environment variable value for {key}"
+            );
+        }
         ensure!(
             matches!(
                 self.theme.preset.as_str(),
@@ -579,5 +629,52 @@ mod tests {
             Config::load(dir.path()).unwrap().theme.colors["accent"],
             "#333333"
         );
+    }
+
+    #[test]
+    fn custom_env_round_trips_and_validates_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        config
+            .launch
+            .custom_env
+            .insert("LARP_D3D12_DRED".into(), "1".into());
+        config.save(dir.path()).unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.launch.custom_env["LARP_D3D12_DRED"], "1");
+
+        config
+            .launch
+            .custom_env
+            .insert("BAD=NAME".into(), "1".into());
+        assert!(config.validate().is_err());
+        config.launch.custom_env.remove("BAD=NAME");
+
+        config
+            .launch
+            .custom_env
+            .insert("PATH".into(), "C:\\evil".into());
+        assert!(config.validate().is_err());
+        config.launch.custom_env.remove("PATH");
+
+        config
+            .launch
+            .custom_env
+            .insert("LARP_GAME_DIR".into(), "D:\\other".into());
+        assert!(config.validate().is_err());
+        config.launch.custom_env.remove("LARP_GAME_DIR");
+
+        config
+            .launch
+            .custom_env
+            .insert("larp_d3d12_dred".into(), "0".into());
+        assert!(config.validate().is_err());
+        config.launch.custom_env.remove("larp_d3d12_dred");
+
+        config
+            .launch
+            .custom_env
+            .insert("LARP_TEST_CTRL".into(), "a\nb".into());
+        assert!(config.validate().is_err());
     }
 }

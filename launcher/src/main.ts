@@ -1984,6 +1984,11 @@ function renderKeybindsTab(): string {
     })
     .join('')
 
+  const isStandardPreset =
+    (b.keys['LS'] ?? []).includes('Shift') && (b.keys['A'] ?? []).includes('Space')
+  const isClassicPreset =
+    (b.keys['A'] ?? []).includes('Shift') && (b.keys['X'] ?? []).includes('Space')
+
   return `
     <div class="kb-toolbar">
       <div class="kb-toolbar-meta">
@@ -1998,7 +2003,11 @@ function renderKeybindsTab(): string {
     <div class="callout">
       <div class="callout-body">
         <span class="callout-icon">${icons.info}</span>
-        <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure GTA VI's in-game controller scheme (<strong>Pause → Settings → Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
+        <span class="callout-text"><strong>Control Preset:</strong> Pick the preset that matches GTA VI's in-game controller scheme (<strong>Pause → Settings → Controls</strong>). <strong>Default</strong> works out of the box with GTA VI's default scheme (Shift sprints, Space jumps, Ctrl crouches, R reloads, V/M camera &amp; map).</span>
+      </div>
+      <div class="callout-actions" style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+        <button type="button" class="btn sm ${isStandardPreset ? 'primary' : ''}" data-kb-preset="standard">Default (GTA VI Standard)</button>
+        <button type="button" class="btn sm ${isClassicPreset ? 'primary' : ''}" data-kb-preset="classic">Classic (GTA V Style)</button>
       </div>
     </div>
 
@@ -2298,6 +2307,69 @@ function drawSettingsTabContent(): void {
       <div class="adv-section">
         <h3 class="adv-section-title">Overrides &amp; Entitlements</h3>
         <div class="flat-rows">${overridesHtml}</div>
+      </div>`
+  }
+
+  const customEnvMap = config.launch.customEnv ?? {}
+  const customEnvEntries = Object.entries(customEnvMap).sort(([a], [b]) => a.localeCompare(b))
+  const envPresets: { key: string; value: string; label: string }[] = [
+    { key: 'LARP_D3D12_DRED', value: '1', label: 'DRED Breadcrumbs' },
+    { key: 'LARP_D3D12_DRED', value: 'hw', label: 'DRED Page Faults' },
+    { key: 'LARP_D3D12_DEBUG', value: '1', label: 'D3D12 Debug' },
+    { key: 'LARP_AMD_FAST_FP', value: '0', label: 'Disable Fast-FP' },
+    { key: 'LARP_KILLS_GO_ON', value: '0', label: 'Disable Kills-Go-On' },
+  ]
+  const envSearchMatch =
+    matches(
+      'custom environment variables env dred debug fast fp',
+      ...customEnvEntries.flatMap(([k, v]) => [k, v]),
+      ...envPresets.flatMap(p => [p.key, p.label]),
+    )
+  if (envSearchMatch) {
+    const presetBtns = envPresets
+      .map(p => {
+        const active = customEnvMap[p.key] === p.value
+        return `<button type="button" class="btn sm ${active ? 'primary' : 'ghost'}" data-env-preset-key="${esc(p.key)}" data-env-preset-val="${esc(p.value)}" title="${esc(p.key)}=${esc(p.value)}">${esc(p.key)}=${esc(p.value)}</button>`
+      })
+      .join('')
+    const rowsHtml = customEnvEntries
+      .map(
+        ([k, v]) => `
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label" style="font-family:var(--font-mono,monospace)">${esc(k)}</span></div>
+          </div>
+          <div class="setting-control-cell" style="display:flex;gap:8px;align-items:center">
+            <input type="text" class="input" style="width:160px;font-family:var(--font-mono,monospace)" data-env-val="${esc(k)}" value="${esc(v)}" spellcheck="false" autocomplete="off" aria-label="${esc(k)}">
+            <button type="button" class="btn sm ghost" data-env-remove="${esc(k)}" title="Remove ${esc(k)}" aria-label="Remove ${esc(k)}">${icons.close}</button>
+          </div>
+        </div>`,
+      )
+      .join('')
+    sections += `
+      <div class="adv-section">
+        <h3 class="adv-section-title">Custom Environment Variables</h3>
+        <div class="flat-rows">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><span class="setting-label">Quick Diagnostic Presets</span></div>
+              <p class="setting-desc">Click to toggle common debugging and workaround flags passed to vodka.exe on launch.</p>
+            </div>
+            <div class="setting-control-cell" style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">${presetBtns}</div>
+          </div>
+          ${rowsHtml}
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><span class="setting-label">Add Variable</span></div>
+              <p class="setting-desc">Overrides launcher defaults when set (e.g. LARP_D3D12_DRED = 1).</p>
+            </div>
+            <div class="setting-control-cell" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
+              <input type="text" class="input" id="custom-env-key" style="width:190px;font-family:var(--font-mono,monospace)" placeholder="LARP_D3D12_DRED" spellcheck="false" autocomplete="off" aria-label="Variable name">
+              <input type="text" class="input" id="custom-env-val" style="width:110px;font-family:var(--font-mono,monospace)" placeholder="1" spellcheck="false" autocomplete="off" aria-label="Variable value">
+              <button type="button" class="btn sm primary" data-action="add-custom-env">+ Add</button>
+            </div>
+          </div>
+        </div>
       </div>`
   }
   if (untestedGroupsHtml) {
@@ -3308,6 +3380,10 @@ async function resetActiveSettingsTab(): Promise<void> {
       ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
     ]
     launchChanged = resetKeys(allAdv)
+    if (config.launch.customEnv && Object.keys(config.launch.customEnv).length > 0) {
+      config.launch.customEnv = {}
+      launchChanged = true
+    }
   }
 
   drawSettingsTabContent()
@@ -3912,6 +3988,120 @@ function wireEvents(): void {
           void persistBindings('Keybind removed')
         }
         return
+      } else if (button.dataset.envPresetKey) {
+        const key = button.dataset.envPresetKey.toUpperCase()
+        const val = button.dataset.envPresetVal ?? '1'
+        const prev = { ...(config.launch.customEnv ?? {}) }
+        const env = { ...prev }
+        if (env[key] === val) {
+          delete env[key]
+          config.launch.customEnv = env
+          drawSettingsTabContent()
+          void saveConfig(`Removed ${key}`).catch(() => {
+            config.launch.customEnv = prev
+            drawSettingsTabContent()
+          })
+        } else {
+          env[key] = val
+          config.launch.customEnv = env
+          drawSettingsTabContent()
+          void saveConfig(`${key}=${val}`).catch(() => {
+            config.launch.customEnv = prev
+            drawSettingsTabContent()
+          })
+        }
+        return
+      } else if (button.dataset.envRemove) {
+        const key = button.dataset.envRemove
+        const prev = { ...(config.launch.customEnv ?? {}) }
+        const env = { ...prev }
+        delete env[key]
+        config.launch.customEnv = env
+        drawSettingsTabContent()
+        void saveConfig(`Removed ${key}`).catch(() => {
+          config.launch.customEnv = prev
+          drawSettingsTabContent()
+        })
+        return
+      } else if (button.dataset.action === 'add-custom-env') {
+        const keyEl = el<HTMLInputElement>('custom-env-key')
+        const valEl = el<HTMLInputElement>('custom-env-val')
+        const key = (keyEl?.value ?? '').trim().toUpperCase()
+        const val = (valEl?.value ?? '').trim()
+        if (!key || !/^[A-Za-z0-9_]{1,128}$/.test(key)) {
+          setNotice(t('Invalid variable name (use letters, digits, underscores).'), true)
+          keyEl?.focus()
+          return
+        }
+        const reservedEnvKeys = new Set([
+          'PATH',
+          'PATHEXT',
+          'SYSTEMROOT',
+          'WINDIR',
+          'COMSPEC',
+          'APPDATA',
+          'LOCALAPPDATA',
+          'USERPROFILE',
+          'TEMP',
+          'TMP',
+          'LARP_GAME_DIR',
+          'LARP_DATA_DIR',
+          'LARP_CACHE_DIR',
+          'LARP_SHADER_REPLACE',
+          'LARP_MFG_UNLOCKER',
+          'LARP_DLSS_PATH',
+          'LARP_FSR_PATH',
+          'LARP_XESS_PATH',
+          'LARP_STREAMLINE_DIR',
+          'LARP_MNK_BINDINGS',
+        ])
+        if (reservedEnvKeys.has(key)) {
+          setNotice(`Cannot override managed or system environment variable: ${key}`, true)
+          keyEl?.focus()
+          return
+        }
+        if (/[\0\r\n]/.test(val)) {
+          setNotice(`Invalid environment variable value for ${key}`, true)
+          valEl?.focus()
+          return
+        }
+        const prev = { ...(config.launch.customEnv ?? {}) }
+        const env: Values = {}
+        for (const [existingKey, existingVal] of Object.entries(prev)) {
+          if (existingKey.toUpperCase() !== key) env[existingKey] = existingVal
+        }
+        env[key] = val
+        config.launch.customEnv = env
+        drawSettingsTabContent()
+        void saveConfig(`${key}=${val}`).catch(() => {
+          config.launch.customEnv = prev
+          drawSettingsTabContent()
+        })
+        return
+      } else if (button.dataset.kbPreset && bindingsState) {
+        const preset = button.dataset.kbPreset
+        if (preset === 'standard') {
+          bindingsState.keys['A'] = ['Space', 'Enter']
+          bindingsState.keys['B'] = ['Ctrl', 'Backspace']
+          bindingsState.keys['X'] = ['R', 'X']
+          bindingsState.keys['LS'] = ['Shift']
+          bindingsState.keys['View'] = ['V', 'M']
+          bindingsState.keys['Sprint'] = []
+          bindingsState.sprintMode = 'hold'
+          drawSettingsTabContent()
+          void persistBindings('Applied Default (GTA VI Standard) preset')
+        } else if (preset === 'classic') {
+          bindingsState.keys['A'] = ['Shift', 'Enter']
+          bindingsState.keys['B'] = ['R', 'Backspace']
+          bindingsState.keys['X'] = ['Space', 'X']
+          bindingsState.keys['LS'] = ['Ctrl']
+          bindingsState.keys['View'] = ['V', 'M']
+          bindingsState.keys['Sprint'] = []
+          bindingsState.sprintMode = 'tap'
+          drawSettingsTabContent()
+          void persistBindings('Applied Classic preset')
+        }
+        return
       } else if (button.dataset.kbSprint && bindingsState) {
         bindingsState.sprintMode = button.dataset.kbSprint as SprintMode
         drawSettingsTabContent()
@@ -3972,7 +4162,7 @@ function wireEvents(): void {
           await changePath('mfgUnlocker', '')
         } else {
           const defVal = boot.defaultLaunch[key as keyof LaunchOptions]
-          setLaunchOptionValue(key as keyof LaunchOptions, defVal)
+          setLaunchOptionValue(key as keyof LaunchOptions, defVal as string | number | boolean | null)
         }
       } else if (button.dataset.logFilter) {
         logFilter = button.dataset.logFilter as LogFilter
@@ -4032,6 +4222,20 @@ function wireEvents(): void {
       } else {
         target.value = String(bindingsState[key])
       }
+    } else if (target.dataset.envVal) {
+      const key = target.dataset.envVal
+      const prev = { ...(config.launch.customEnv ?? {}) }
+      if (/[\0\r\n]/.test(target.value)) {
+        setNotice(`Invalid environment variable value for ${key}`, true)
+        target.value = prev[key] ?? ''
+        return
+      }
+      const env = { ...prev, [key]: target.value }
+      config.launch.customEnv = env
+      void saveConfig(`${key}=${target.value}`).catch(() => {
+        config.launch.customEnv = prev
+        drawSettingsTabContent()
+      })
     } else if (target.dataset.swatchHex) {
       const token = target.dataset.swatchHex
       if (!isValidHex(target.value)) {

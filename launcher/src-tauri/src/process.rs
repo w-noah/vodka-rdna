@@ -553,6 +553,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_SKIP_INTRO", "1");
         child.arg("-skipToIIS");
     }
+    for (key, value) in &launch.custom_env {
+        child.env(key, value);
+    }
     Ok(child)
 }
 
@@ -710,6 +713,27 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
+            if !config.launch.custom_env.is_empty() {
+                let pairs = config
+                    .launch
+                    .custom_env
+                    .iter()
+                    .map(|(k, v)| {
+                        let upper = k.to_ascii_uppercase();
+                        if upper.starts_with("LARP_") {
+                            if MANAGED_LARP_ENV_KEYS.contains(&upper.as_str()) {
+                                format!("{k}={v} (overrides launcher setting)")
+                            } else {
+                                format!("{k}={v}")
+                            }
+                        } else {
+                            format!("{k}=<redacted>")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                output.note(format!("Custom env: {pairs}"));
+            }
             if safe_start {
                 output.note("Safe start: the last Play ended with a GPU device reset, so this start runs once with frame generation and Anti-Lag off. Your settings are unchanged: the next start after a clean exit uses them again.");
             }
@@ -1605,5 +1629,38 @@ mod tests {
         assert!(check_version_change(&base, &cache, "1.3.5"));
         assert!(!cache.join("shaders").exists());
         assert!(base.join(UPDATE_RECOMPILE_MARKER).is_file());
+    }
+
+    #[test]
+    fn custom_env_is_passed_to_command_and_overrides_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("bin");
+        let game = dir.path().join("game");
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(root.join("shader-replace").join("dummy.dxil"), b"dxil").unwrap();
+        fs::create_dir_all(&game).unwrap();
+        let exe = root.join("vodka.exe");
+        fs::write(&exe, b"").unwrap();
+        fs::write(game.join(GAME_EXE), b"").unwrap();
+
+        let mut config = Config::initial(dir.path());
+        config.paths.game_dir = game;
+        config.paths.larp_exe = exe;
+        config
+            .launch
+            .custom_env
+            .insert("LARP_D3D12_DRED".into(), "1".into());
+        config
+            .launch
+            .custom_env
+            .insert("LARP_PERF_OVERLAY".into(), "1".into());
+
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let envs: std::collections::HashMap<_, _> = child
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("LARP_D3D12_DRED").map(String::as_str), Some("1"));
+        assert_eq!(envs.get("LARP_PERF_OVERLAY").map(String::as_str), Some("1"));
     }
 }
