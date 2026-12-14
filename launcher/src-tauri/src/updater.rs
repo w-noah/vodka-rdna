@@ -704,14 +704,11 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
             let _ = fs::remove_file(&legacy);
         }
     }
-    emit_progress(
-        app,
-        "installing",
-        "Clearing shader and pipeline cache for recompilation…",
-        0,
-        None,
-    );
-    process::mark_recompile_after_update(base, &cache_dir, &info.latest_version);
+    emit_progress(app, "installing", "Finishing the update…", 0, None);
+    // The shader and pipeline caches stay: they are keyed by shader source and
+    // host limits, so an update does not need them rebuilt. An update that
+    // cleared them made the first Play sit through Prepare Shaders again.
+    process::check_version_change(base, &cache_dir, &info.latest_version);
 
     let mut relaunch_target = current_exe.clone();
     if let Some(new_launcher) = launcher_bytes {

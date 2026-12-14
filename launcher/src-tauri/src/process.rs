@@ -1075,59 +1075,31 @@ pub const UPDATE_RECOMPILE_MARKER: &str = "logs/recompile-after-update";
 /// caches and force recompilation once.
 const LAST_VERSION_MARKER: &str = "logs/last-launcher-version";
 
-/// Deletes only the translated shader and compiled pipeline caches under
-/// `cache_dir`, preserving DirectStorage (`dstorage/`) and relocated game
-/// image (`images/`) caches.
-pub fn clear_shader_and_pipeline_cache(cache_dir: &Path) {
-    if cache_dir.as_os_str().is_empty() {
-        return;
-    }
-    for sub in ["shaders", "pipelines"] {
-        let dir = cache_dir.join(sub);
-        if dir.exists() {
-            let _ = fs::remove_dir_all(&dir);
-        }
-    }
-}
-
-/// Clears cached shaders and compiled pipelines and marks that the next Play
-/// must recompile them before launching the game.
-pub fn mark_recompile_after_update(base: &Path, cache_dir: &Path, version: &str) {
-    clear_shader_and_pipeline_cache(cache_dir);
-    let _ = fs::create_dir_all(base.join("logs"));
-    let _ = fs::write(base.join(UPDATE_RECOMPILE_MARKER), format!("{version}\n"));
-    let _ = fs::write(base.join(LAST_VERSION_MARKER), format!("{version}\n"));
-}
-
-/// Checks whether the launcher version changed since the last run. If so (or if
-/// upgrading from an older launcher with an existing shader/pipeline cache),
-/// clears stale shader/pipeline caches once and marks the next Play to force
-/// recompilation. Returns `true` if a recompile was triggered.
+/// Remembers which launcher version ran last, and nothing else.
+///
+/// A version change does **not** clear the shader/pipeline caches and does not
+/// queue a pre-play recompile: the disk cache is keyed by the shader source
+/// hash and the host limits, so entries a build no longer wants are simply
+/// never read. Clearing it made every update a fresh install — the first Play
+/// after it had to sit through Prepare Shaders again (a full read of the game
+/// folder). Rebuilding the cache stays a button, never a toll on Play.
+///
+/// Returns whether a recompile was queued, which is now never.
 pub fn check_version_change(base: &Path, cache_dir: &Path, current_version: &str) -> bool {
+    let _ = cache_dir;
     let version_path = base.join(LAST_VERSION_MARKER);
     let recorded = fs::read_to_string(&version_path)
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    match recorded.as_deref() {
-        Some(prev) if prev == current_version => false,
-        Some(_) => {
-            mark_recompile_after_update(base, cache_dir, current_version);
-            true
-        }
-        None => {
-            let has_existing_cache = !cache_dir.as_os_str().is_empty()
-                && (cache_dir.join("shaders").exists() || cache_dir.join("pipelines").exists());
-            if has_existing_cache {
-                mark_recompile_after_update(base, cache_dir, current_version);
-                true
-            } else {
-                let _ = fs::create_dir_all(base.join("logs"));
-                let _ = fs::write(&version_path, format!("{current_version}\n"));
-                false
-            }
-        }
+    if recorded.as_deref() != Some(current_version) {
+        let _ = fs::create_dir_all(base.join("logs"));
+        let _ = fs::write(&version_path, format!("{current_version}\n"));
     }
+    // Drops a marker left by an update installed through the launcher, or by an
+    // older build that did force a recompile.
+    let _ = fs::remove_file(base.join(UPDATE_RECOMPILE_MARKER));
+    false
 }
 
 /// DXGI_ERROR_DEVICE_REMOVED (0x887A0005), DEVICE_HUNG (0x887A0006) and
@@ -1568,67 +1540,40 @@ mod tests {
     }
 
     #[test]
-    fn update_recompile_clears_only_shader_and_pipeline_caches() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().join("base");
-        let cache = temp.path().join("cache");
-        for sub in ["shaders", "pipelines", "dstorage", "images"] {
-            let dir = cache.join(sub);
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("file.bin"), b"data").unwrap();
-        }
-
-        mark_recompile_after_update(&base, &cache, "1.3.4");
-
-        assert!(!cache.join("shaders").exists(), "shaders cache must be cleared");
-        assert!(!cache.join("pipelines").exists(), "pipelines cache must be cleared");
-        assert!(cache.join("dstorage").join("file.bin").is_file(), "dstorage cache must be kept");
-        assert!(cache.join("images").join("file.bin").is_file(), "images cache must be kept");
-        assert!(base.join(UPDATE_RECOMPILE_MARKER).is_file());
-        assert_eq!(
-            fs::read_to_string(base.join(LAST_VERSION_MARKER)).unwrap().trim(),
-            "1.3.4"
-        );
-    }
-
-    #[test]
-    fn version_change_triggers_recompile_once_and_preserves_partial_progress() {
+    fn version_change_keeps_the_shader_cache_and_queues_no_recompile() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("base");
         let cache = temp.path().join("cache");
 
-        // Fresh install without existing cache: records version without forcing update recompile.
+        // Fresh install: records the version, nothing else.
         assert!(!check_version_change(&base, &cache, "1.3.4"));
         assert!(!base.join(UPDATE_RECOMPILE_MARKER).exists());
 
-        // Simulate compiled shaders & pipelines on 1.3.4.
+        // Compiled shaders & pipelines on 1.3.4.
         fs::create_dir_all(cache.join("shaders")).unwrap();
         fs::create_dir_all(cache.join("pipelines")).unwrap();
         fs::write(cache.join("shaders").join("a.bin"), b"old").unwrap();
 
-        // Same version restart: does not clear or force recompile.
+        // Same version restart.
         assert!(!check_version_change(&base, &cache, "1.3.4"));
         assert!(cache.join("shaders").join("a.bin").is_file());
 
-        // New version 1.3.5: clears cache and sets marker.
-        assert!(check_version_change(&base, &cache, "1.3.5"));
-        assert!(!cache.join("shaders").exists());
-        assert!(!cache.join("pipelines").exists());
-        assert!(base.join(UPDATE_RECOMPILE_MARKER).is_file());
-
-        // Partial progress on 1.3.5 before recompile finishes: restarting 1.3.5 keeps it.
-        fs::create_dir_all(cache.join("shaders")).unwrap();
-        fs::write(cache.join("shaders").join("partial.bin"), b"new").unwrap();
+        // New version: the cache survives and Play is not made to recompile.
         assert!(!check_version_change(&base, &cache, "1.3.5"));
-        assert!(cache.join("shaders").join("partial.bin").is_file());
-        assert!(base.join(UPDATE_RECOMPILE_MARKER).is_file());
+        assert!(cache.join("shaders").join("a.bin").is_file());
+        assert!(cache.join("pipelines").is_dir());
+        assert!(!base.join(UPDATE_RECOMPILE_MARKER).exists());
 
-        // Upgrade from older pre-marker launcher (no LAST_VERSION_MARKER, but cache exists).
+        // A marker left by an update installed through the launcher is dropped.
+        fs::write(base.join(UPDATE_RECOMPILE_MARKER), b"1.3.5\n").unwrap();
+        assert!(!check_version_change(&base, &cache, "1.3.5"));
+        assert!(!base.join(UPDATE_RECOMPILE_MARKER).exists());
+
+        // Upgrade from an older pre-marker launcher: cache still kept.
         let _ = fs::remove_file(base.join(LAST_VERSION_MARKER));
-        let _ = fs::remove_file(base.join(UPDATE_RECOMPILE_MARKER));
-        assert!(check_version_change(&base, &cache, "1.3.5"));
-        assert!(!cache.join("shaders").exists());
-        assert!(base.join(UPDATE_RECOMPILE_MARKER).is_file());
+        assert!(!check_version_change(&base, &cache, "1.3.6"));
+        assert!(cache.join("shaders").join("a.bin").is_file());
+        assert!(!base.join(UPDATE_RECOMPILE_MARKER).exists());
     }
 
     #[test]
