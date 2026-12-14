@@ -6,6 +6,13 @@ name: build
 on:
   workflow_dispatch:
   workflow_call:
+    # sync-upstream 合完上游会自己打 tag 再叫这里，tag 由它算、这里只管发。
+    inputs:
+      tag:
+        description: '要发布的 tag（形如 v1.4.1-pre.3-ds.1）；空表示只编不发'
+        type: string
+        required: false
+        default: ''
   push:
     branches:
       - dualsense-parity
@@ -16,7 +23,8 @@ on:
       - 'docs/**'
 
 concurrency:
-  group: build-${{ github.ref }}
+  # 带 tag 的那次（发版）和推分支触发的那次各占一组，免得互相 cancel 掉。
+  group: build-${{ inputs.tag || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -74,12 +82,12 @@ jobs:
       # 打 tag 时发布 Release：启动器 updater 读 /releases?per_page=1，
       # 取资产 vodka-rdna-win64.zip（与 SHA256SUMS.txt 校验）。
       - name: 发布 Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = "${{ inputs.tag || github.ref_name }}"
           $zip = (Get-Item dist\vodka-rdna-win64.zip).FullName
           $sums = (Get-Item dist\SHA256SUMS.txt).FullName
           $notes = @"
@@ -90,6 +98,7 @@ jobs:
           - 扳机与灯条：读 pad class apply 的 PS5 效果对象，26/26 与 PS5 逐字节一致
           - R2 notch、自适应限速、PS5 马达拆分曲线、车辆引擎触觉
           - SDL 独占手柄并行输出报告（SDL_SendGamepadEffect）
+          - 触摸板：地图上单指平移、双指捏合缩放（吃 SDL 手柄事件，阈值用 larpcity 原值）
 
           启动器更新源：本仓库 Releases，资产 vodka-rdna-win64.zip。
           "@
