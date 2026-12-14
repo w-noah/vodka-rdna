@@ -59,6 +59,57 @@ static HOVER_TAKEN: AtomicU64 = AtomicU64::new(0);
 static MAP_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ZOOM_WHEEL: AtomicI32 = AtomicI32::new(0);
 static DRAG: Mutex<Option<DragStep>> = Mutex::new(None);
+/// The client area's size in pixels, as last seen: a touchpad's pan is
+/// normalized and the map's drag counts pixels.
+static CLIENT: Mutex<(i32, i32)> = Mutex::new((1920, 1080));
+/// Where a touchpad's pan has taken the map's cursor (normalized), apart
+/// from the mouse's.
+static TOUCH_X: AtomicU32 = AtomicU32::new(0x3f00_0000);
+static TOUCH_Y: AtomicU32 = AtomicU32::new(0x3f00_0000);
+
+/// A touchpad's pan on the map: `dx` and `dy` as fractions of the client
+/// area's width and height, the way the map's own drag takes them. A step
+/// the map has not taken yet holds this one's total.
+pub fn push_touch_drag(dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    let (width, height) = *lock(&CLIENT);
+    let prev = [
+        f32::from_bits(TOUCH_X.load(Ordering::Relaxed)),
+        f32::from_bits(TOUCH_Y.load(Ordering::Relaxed)),
+    ];
+    let cur = [
+        (prev[0] + dx).clamp(0.0, 1.0),
+        (prev[1] + dy).clamp(0.0, 1.0),
+    ];
+    TOUCH_X.store(cur[0].to_bits(), Ordering::Relaxed);
+    TOUCH_Y.store(cur[1].to_bits(), Ordering::Relaxed);
+    let mut drag = lock(&DRAG);
+    match drag.as_mut() {
+        Some(step) => {
+            step.cur_norm = cur;
+            step.dx_px += (dx * width as f32).round() as i32;
+            step.dy_px += (dy * height as f32).round() as i32;
+        }
+        None => {
+            *drag = Some(DragStep {
+                prev_norm: prev,
+                cur_norm: cur,
+                dx_px: (dx * width as f32).round() as i32,
+                dy_px: (dy * height as f32).round() as i32,
+            });
+        }
+    }
+}
+
+/// A touchpad's pinch on the map, in `WM_MOUSEWHEEL` units (120 a notch):
+/// added to what the map takes.
+pub fn push_zoom_wheel(units: i32) {
+    if units != 0 {
+        ZOOM_WHEEL.fetch_add(units, Ordering::Relaxed);
+    }
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -240,6 +291,9 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
     }
     let at = ((lparam & 0xffff) as u16 as i16 as i32, ((lparam >> 16) & 0xffff) as u16 as i16 as i32);
     let size = client(hwnd);
+    if let Some(size) = size {
+        *lock(&CLIENT) = size;
+    }
     let norm = size.map_or_else(cursor_norm, |s| norm_at(at.0, at.1, s));
     let place = |norm: [f32; 2]| {
         let moved = cursor_norm() != norm;

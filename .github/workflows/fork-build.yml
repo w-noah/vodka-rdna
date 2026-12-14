@@ -9,6 +9,7 @@ on:
   push:
     branches:
       - dualsense-parity
+      - touchpad-sdl
     tags:
       - 'v*'
     paths-ignore:

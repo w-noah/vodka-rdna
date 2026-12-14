@@ -328,6 +328,12 @@ trait Source: Send {
     fn pad_is_playstation(&self, _slot: usize) -> bool {
         false
     }
+    /// The slot's touchpad since the last call, when it changed: the
+    /// fingers' points (normalized, right and down) and whether its click is
+    /// down. `None` where the source gives none (XInput knows no touchpad).
+    fn touchpad(&mut self, _slot: usize) -> Option<(touchpad::TouchFrame, bool)> {
+        None
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -711,6 +717,8 @@ pub struct Hub {
     /// not set yet: [`RUMBLE_SET`], the low motor's level << 16, the high's.
     rumble: AtomicU64,
     state: Mutex<State>,
+    /// A gesture's state per slot: the touchpad's fingers from poll to poll.
+    touchpads: Mutex<[touchpad::TouchpadTracker; PADS]>,
     /// A device callback returned.
     returned: Condvar,
 }
@@ -749,6 +757,7 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
             }),
+            touchpads: Mutex::new(std::array::from_fn(|_| touchpad::TouchpadTracker::new())),
             returned: Condvar::new(),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
@@ -808,10 +817,38 @@ impl Hub {
         lock(&self.state)
     }
 
+    /// Feeds the slots' touchpads what the source gave, and takes what the
+    /// gestures mean: the map's pan and pinch, and a virtual D-pad pulse.
+    fn touchpads(&self, touch: &[Option<(touchpad::TouchFrame, bool)>; PADS]) -> u32 {
+        let mode = touchpad::mode();
+        if mode == touchpad::TouchpadMode::Off {
+            return 0;
+        }
+        let map_open = crate::mouselook::map_active();
+        let now = Instant::now();
+        let mut trackers = lock(&self.touchpads);
+        let mut pulse = 0;
+        for (slot, touch) in touch.iter().enumerate() {
+            let Some(&(frame, clicked)) = touch.as_ref() else {
+                continue;
+            };
+            let packets = touchpad::packets_of(frame);
+            let out = trackers[slot].update(mode, &packets, clicked, map_open, false, now);
+            if out.map_pan != [0.0, 0.0] {
+                menumouse::push_touch_drag(out.map_pan[0], out.map_pan[1]);
+            }
+            if out.map_zoom != 0 {
+                menumouse::push_zoom_wheel(out.map_zoom);
+            }
+            pulse |= out.pulse_buttons;
+        }
+        pulse
+    }
+
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, ps_slots, keys) = {
+        let (pads, ps_slots, keys, touch) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -819,8 +856,9 @@ impl Hub {
             let ps_slots: [bool; PADS] = std::array::from_fn(|slot| source.pad_is_playstation(slot));
             let typed = Instant::now();
             let keys = source.keys();
+            let touch: [_; PADS] = std::array::from_fn(|slot| source.touchpad(slot));
             stats::poll_host(wait, typed.elapsed());
-            (pads, ps_slots, keys)
+            (pads, ps_slots, keys, touch)
         };
         // Native Windows HID PlayStation fallback (USB + Bluetooth, zero SDL3 required):
         // if SDL3 didn't already open a PlayStation pad, merge native HID DualSense/DS4 input.
@@ -856,6 +894,10 @@ impl Hub {
         let mut host_pad = merged(&pads);
         if let Some(ps) = hid_ps_pad {
             host_pad = with_keys(host_pad, &ps);
+        }
+        let touch_pulse = self.touchpads(&touch);
+        if touch_pulse != 0 {
+            host_pad.buttons |= touch_pulse;
         }
         let (pad, keys) = held_at_menu(menu_input(host_pad, perf_key(keys)));
         let events = self.state().poll(&self.devices, pad, keys);
