@@ -26,6 +26,7 @@ jobs:
     outputs:
       changed: ${{ steps.merge.outputs.changed }}
       upstream: ${{ steps.merge.outputs.upstream }}
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,10 +59,36 @@ jobs:
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "已合并上游 $sha"
 
+      # 版本号：跟上游 tag（形如 v1.4.1-pre.3）+ "-ds.N"，同一上游版本下 N 递增；
+      # 上游一换版本，N 从 1 重新起。tag 只在这里打，构建由下面的 build job 负责。
+      - name: 算版本号
+        id: tag
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          set -e
+          git fetch --tags --force upstream >/dev/null 2>&1
+          base=$(git tag --list 'v*' --sort=-v:refname | grep -v -- '-ds\.' | head -1 | sed 's/^v//')
+          if [ -z "$base" ]; then
+            echo "::error::上游一个 v* tag 都没取到，版本号算不出来"
+            exit 1
+          fi
+          last=$(git tag --list "v${base}-ds.*" | sed 's/.*-ds\.//' | sort -n | tail -1)
+          n=$(( ${last:-0} + 1 ))
+          echo "tag=v${base}-ds.${n}" >> "$GITHUB_OUTPUT"
+          echo "上游基版本 $base，本次发布 v${base}-ds.${n}"
+
+      - name: 打 tag
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          git tag "${{ steps.tag.outputs.tag }}"
+          git push origin "refs/tags/${{ steps.tag.outputs.tag }}"
+
   build:
     needs: sync
     if: needs.sync.outputs.changed == 'true'
     uses: ./.github/workflows/fork-build.yml
+    with:
+      tag: ${{ needs.sync.outputs.tag }}
 
   watch-parity:
     runs-on: ubuntu-latest
