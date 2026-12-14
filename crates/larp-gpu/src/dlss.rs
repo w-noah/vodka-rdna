@@ -1605,6 +1605,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 depth,
                 vectors,
                 exposure,
+                reactive,
                 output: out,
                 jitter,
                 vectors_scale: scale,

@@ -45,12 +45,9 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// The most verbose level this build can log.
-const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
-    LevelFilter::TRACE
-} else {
-    LevelFilter::INFO
-};
+/// The most verbose level this build can log. Release builds still default to
+/// `info`, but honor `LARP_LOG` (e.g. Diagnostic Mode) up to `TRACE`.
+const CAP: LevelFilter = LevelFilter::TRACE;
 
 /// The filter without `LARP_LOG`: info, and in a diagnostics build the
 /// debug lines of the layer's own crates (every target starting `larp`).
@@ -60,19 +57,38 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+fn diagnostic_mode() -> bool {
+    std::env::var("LARP_DIAGNOSTIC")
+        .ok()
+        .is_some_and(|v| {
+            let v = v.trim();
+            !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
+        })
+}
+
 pub fn init() {
+    let diag = diagnostic_mode();
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+        .unwrap_or_else(|| {
+            if diag {
+                EnvFilter::new("info,larp=debug")
+            } else {
+                EnvFilter::new(DEFAULT)
+            }
+        });
+    let fmt = tracing_subscriber::fmt::layer()
+        .with_target(true)
+        .with_thread_ids(diag)
+        .with_thread_names(diag)
+        .with_file(diag)
+        .with_line_number(diag)
+        .with_writer(std::io::stderr);
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_target(true)
-                .with_writer(std::io::stderr),
-        )
+        .with(fmt)
         .try_init();
 }

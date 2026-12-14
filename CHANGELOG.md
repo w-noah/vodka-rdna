@@ -1,8 +1,33 @@
 # Changelog
 
+## 1.4.1-pre.2-ds.1 — 上游 v1.4.1-pre.2 并入：RDNA 2/3 着色器与上采样、FSR 帧生成、硬件预设、Mods、诊断模式 + DualSense Parity 1.3
+
+DualSense 补丁与上一版一致，上游新增：
+
+- **GPU, Shader & Upscaler Fixes**:
+  - **RDNA 2 non-uniform descriptor index fix & cache key**: adds `LARP_HEAP_NONUNIFORM` (default-on for `0x3e28ebd6128bd351` on RDNA 2) and includes RDNA 2 and effective `LARP_KILLS_GO_ON` policy in shader-cache and pipeline-manifest keys.
+  - **RX 7600M XT (`0x73F0`, Navi 33) classification**: treats `0x73F0` as RDNA 3 rather than RDNA 2 so it stays in `glass_safe_device`.
+  - **FSR Frame Generation proxy HUD-less 4-frame ring**: rotates `proxy_hudless` across 4 buffers (`PROXY_HUDLESS_RING = 4`) so frame `N+1` never overwrites frame `N`'s HUD-less copy while the async proxy present thread is still interpolating.
+  - **FSR aliased-resource barrier ordering & version pinning**: resolves aliased host resources before recording `COMPUTE_READ` transitions in `fsr::dispatch`, and adds `LARP_FSR_VERSION` (e.g. `3.1` / `4.0`) to pin a specific FidelityFX upscaler provider.
+  - **XeSS improvements**: forwards the reactive/responsive mask, adds the Ultra Quality Plus (`<= 1.35x`) preset, and hooks XeSS output into post-upscale sharpening.
+  - **Sampler MIP bias**: prevents double-biasing DLSS when `LARP_MIP_BIAS` is explicitly set.
+  - **Portable face-rig replacement guard**: restricts `CS_FormulaOperation` (`0aa7934094794dbf`) replacement to AMD + Wine/RADV + Wave64 with matching portable heap slots.
+  - **DCC/HTILE SRV layout preservation & off-lock slab drop (#78)**: preserves DCC/HTILE compression on SRV layouts (opt-in via `LARP_KEEP_SRV_LAYOUT=1`) and drops replaced `ownedslab` heaps off-lock.
+  - **Long-run memory telemetry**: logs `placed_textures`, `placed_hosted`, `idle_lists`, `pooled_allocators`, `loose_windows`, and `ram_mb` in `cardmem` summaries.
+- **Launcher, Mods, Presets, Diagnostics & Controls**:
+  - **Hardware-gated Graphics Presets & AMD driver check**: adds `Low` / `Medium` / `High` / `Ultra` presets gated by VRAM & RAM (with manual override), plus AMD Adrenalin driver version detection (minimum baseline `26.11.2`).
+  - **Mods & Script Hooks manager**: adds launcher UI & runtime support (`LARP_SCRIPT_HOOKS`, loaded with `LOAD_WITH_ALTERED_SEARCH_PATH`) to manage `.dll`/`.asi` mods and folder-isolated script hooks.
+  - **Automatic OG VODKA shader sync**: launcher and `play.ps1` / `get-runtimes.ps1` sync the latest replacement shaders from `skuza-oss/vodka` with SHA-256 verification and offline local fallback.
+  - **Diagnostic Mode & Crash Minidumps**: adds launcher Diagnostic Mode (`LARP_DIAGNOSTIC`, `LARP_CRASH_LOG`, `LARP_CRASH_DUMP_DIR`), enables `TRACE` logging in release builds when requested, writes backtraces, loaded module lists, and Windows minidumps (`MiniDumpWriteDump`), and marks diagnostic env vars as runtime-only in the pipeline manifest.
+  - **PC Setup & Pipeline defaults**: adds Windows Defender exclusion check/apply and cache drive storage-tier detection (NVMe / SATA / HDD); enables `lazy_pipelines` by default and adds configurable `pipeline_workers`.
+  - **Controls default & presets**: defaults keyboard bindings to GTA V Default / Classic with one-click switching to GTA VI Standard, adds fallback save paths for `bindings.ini`, and updates Chinese/English F10 menu and launcher translations.
+
+另外本 fork：装包后（含启动器内更新）不再清着色器/管线缓存，也不再排队重编，第一次 Play 不必先做一遍 Prepare Shaders。
+
 ## 1.4.1-pre.1-ds.1 — 上游 v1.4.1-pre.1 全线并入：RT 卡死/显存超预算修复 + DualSense Parity 1.3
 
 与上游 v1.4.1-pre.1 同源，DualSense 补丁与 1.4.1 一致。上游修复：
+
 
 - **Fix random RT GPU page-fault hangs (`0x887A0006`) on Series X / high-FPS runs (#30, #84, #43, #42, #33)**: defer in-place TLAS `HEAP_SLOTS` hold swaps (`SwapShown`) until the rebuilding command list completes on the GPU, keep `prev_holds`/`prev_span` alive while a rebuild is pending, and hold replaced/evicted `Structure`s from `put()`/`gone()` on the command list so BLAS heaps are never freed while still traced.
 - **Fix deterministic first-frame AMD RT build hangs (`0x887A0006`, #84)**: restore global UAV barriers before RT index/position decoders, on `InstanceWait::PriorWork`, before AS builds when no prep pass preceded them, and after AS builds when `title_scratch` is used, preventing AMD's strict scoped-barrier execution from racing on title vertex/instance/scratch buffers.
@@ -24,7 +49,6 @@
 - **扳机与灯条**：直接读 pad class apply 的 PS5 效果对象，自适应扳机、R2 notch、灯条与 PS5 逐字节一致；自适应限速与车辆引擎触觉照常。
 - **启动器**：更新源改为本 fork 的 Releases（`vodka-rdna-win64.zip` + `SHA256SUMS.txt`），`v*` 标签自动构建并发布。
 - **注意**：本版起启动器设置页的「自适应扳机 / 扳机强度 / 灯条 / 触觉反馈」四个开关与 F10「手柄触觉强度」不再生效（由 parity 接管），触摸板手势只剩「点击 = 地图」。
-
 ## 1.4.0 — RX 9000 hang fix, safe AMD Fast-FP recovery, launcher bindings fix, even pacing, and Chinese F10 menu
 
 - **RX 9000 (RDNA 4) no longer hangs on the first world frame (#76)**: full fast float math (`FAST_FP` `0x1f`, `FAST_MUL_LEGACY`) stays on by default on RX 9070 XT / 9070 / 9060 XT (Navi 48 `0x7550`–`0x755F`, Navi 44 `0x7590`–`0x759F`), fixing the `Gather_Classified_0` (`c7feccae4e01e454`, `0x887A0006`) hang (#65, #56, #60, #61, #67, #70–#73) and dark squares on sky edges (#58). `LARP_AMD_FAST_FP=1` forces full fast math on any AMD card; `LARP_AMD_FAST_FP=0` forces NaN/Inf-safe math on any AMD card, RDNA 4 included.

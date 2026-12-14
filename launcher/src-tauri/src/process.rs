@@ -96,6 +96,65 @@ pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
     false
 }
 
+/// Pulls the latest replacement shaders from OG VODKA (`skuza-oss/vodka`) into
+/// `root/shader-replace/` before Play or Prepare Shaders (unless the user configured
+/// a custom `shader_replace` path). Falls back to existing local shaders if offline.
+fn sync_latest_og_shaders(config: &Config, root: &Path, output: &mut Output) -> Result<()> {
+    if !config.paths.shader_replace.as_os_str().is_empty() {
+        return Ok(());
+    }
+    output.message("Checking latest OG VODKA shaders…");
+    match crate::runtimes::sync_latest_shaders(root, |message, bytes, total| {
+        if let Some(total) = total.filter(|&t| t > 0) {
+            let pct = (bytes.saturating_mul(100) / total).min(100);
+            output.message(format!("{message} ({pct}%)"));
+        } else {
+            output.message(message);
+        }
+    }) {
+        Ok(crate::runtimes::ShaderSyncOutcome::UpToDate { tag, count }) => {
+            output.note(format!(
+                "OG VODKA replacement shaders are up to date ({tag}, {count} files)."
+            ));
+            Ok(())
+        }
+        Ok(crate::runtimes::ShaderSyncOutcome::Updated {
+            previous_tag,
+            tag,
+            count,
+            removed,
+        }) => {
+            let detail = match previous_tag {
+                Some(prev) if prev != tag => format!("{prev} -> {tag}"),
+                _ => tag,
+            };
+            let pruned = if removed > 0 {
+                format!(", {removed} retired removed")
+            } else {
+                String::new()
+            };
+            output.note(format!(
+                "Updated OG VODKA replacement shaders ({detail}, {count} files{pruned})."
+            ));
+            Ok(())
+        }
+        Err(error) => {
+            let dir = root.join("shader-replace");
+            if crate::runtimes::has_local_shaders(&dir) {
+                output.note(format!(
+                    "Warning: could not check latest OG VODKA shaders ({error:#}); continuing with existing local shader-replace/."
+                ));
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "Missing 'shader-replace' folder next to vodka.exe ({}) and could not download latest OG VODKA shaders: {error:#}",
+                    dir.display()
+                );
+            }
+        }
+    }
+}
+
 /// Warns in the launcher console before Play / Prepare Shaders when foreign
 /// files (such as Victory/ReVictory or LarpCity shader packs) are mixed into
 /// VODKA's `shader-replace/` folder.
@@ -233,6 +292,12 @@ fn overlay_theme_env(theme: &config::Theme) -> String {
 /// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
 const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
+    "LARP_DIAGNOSTIC",
+    "LARP_CRASH_LOG",
+    "LARP_CRASH_DUMP_DIR",
+    "LARP_D3D12_DRED",
+    "LARP_D3D12_DEBUG",
+    "LARP_STALL_S",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
     "LARP_SHADER_REPLACE",
@@ -252,6 +317,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_OWNED",
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
+    "LARP_PIPELINE_WORKERS",
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
@@ -269,6 +335,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
     "LARP_SKIP_INTRO",
+    "LARP_NO_MODS",
+    "LARP_SCRIPT_HOOKS",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -303,7 +371,21 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             child.env_remove(key);
         }
     }
-    child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    let diag = config.launch.diagnostic_mode;
+    child
+        .env("LARP_LOG", if diag { "info,larp=debug" } else { "info" })
+        .env("NO_COLOR", "1")
+        .env("RUST_BACKTRACE", if diag { "full" } else { "1" });
+    if diag {
+        child
+            .env("LARP_DIAGNOSTIC", "1")
+            .env("LARP_D3D12_DRED", "1")
+            .env("LARP_D3D12_DEBUG", "1")
+            .env("LARP_STALL_S", "10");
+    }
+    if let Ok(data) = config::data_dir(&paths.data_dir) {
+        child.env("LARP_CRASH_LOG", data.join("7952987A").join("crashes.log"));
+    }
     if kind == Kind::Profile {
         return Ok(child);
     }
@@ -323,17 +405,15 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                 paths.shader_replace.display()
             );
         }
-        Some(paths.shader_replace.clone())
+        paths.shader_replace.clone()
     } else {
-        Some(root.join("shader-replace")).filter(|path| path.is_dir())
+        // Automatic bundled `shader-replace/` is synced from OG VODKA on launch.
+        root.join("shader-replace")
     };
-    let Some(dir) = shader_replace else {
-        anyhow::bail!(
-            "Missing 'shader-replace' folder next to vodka.exe ({}). Install VODKA's replacement shaders on the Runtimes page (Install All does it).",
-            root.join("shader-replace").display()
-        );
-    };
-    child.env("LARP_SHADER_REPLACE", dir);
+    child.env("LARP_SHADER_REPLACE", shader_replace);
+    if let Some(workers) = config.launch.pipeline_workers {
+        child.env("LARP_PIPELINE_WORKERS", workers.to_string());
+    }
     if kind == Kind::Shaders {
         return Ok(child);
     }
@@ -532,6 +612,22 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
     }
+    if !config.mods.enabled {
+        child.env("LARP_NO_MODS", "1");
+    } else {
+        let active_hooks: Vec<&Path> = config
+            .mods
+            .script_hooks
+            .iter()
+            .filter(|h| h.enabled && h.path.is_file())
+            .map(|h| h.path.as_path())
+            .collect();
+        if !active_hooks.is_empty()
+            && let Ok(joined) = std::env::join_paths(&active_hooks)
+        {
+            child.env("LARP_SCRIPT_HOOKS", joined);
+        }
+    }
 
     child
         .arg("run")
@@ -617,6 +713,7 @@ struct RunReport {
 struct Output {
     app: AppHandle,
     log: File,
+    started_at: Instant,
     status: Status,
 }
 
@@ -627,10 +724,20 @@ impl Output {
     }
 
     fn lines(&mut self, lines: &[Line]) {
+        let elapsed = self.started_at.elapsed().as_secs_f64();
         for line in lines {
-            let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
+            let _ = writeln!(self.log, "[+{elapsed:08.3}s] [{}] {}", line.source, line.text);
         }
+        let _ = self.log.flush();
         let _ = self.app.emit("process-log", lines);
+    }
+
+    fn log_only(&mut self, text: &str) {
+        let elapsed = self.started_at.elapsed().as_secs_f64();
+        for line in text.lines() {
+            let _ = writeln!(self.log, "[+{elapsed:08.3}s] [launcher] {line}");
+        }
+        let _ = self.log.flush();
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -663,18 +770,43 @@ impl Runner {
         &self,
         app: AppHandle,
         base: &Path,
-        config: Config,
+        mut config: Config,
         kind: Kind,
         changes: Values,
     ) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
+        if matches!(kind, Kind::Play | Kind::Shaders) {
+            let hw = crate::hardware::detect();
+            if hw.vendor_id == Some(0x1002) && !hw.amd_driver_ok {
+                let detected = hw
+                    .amd_driver
+                    .as_deref()
+                    .map(|v| format!("Adrenalin {v}"))
+                    .unwrap_or_else(|| "unknown version".to_owned());
+                anyhow::bail!(
+                    "AMD Adrenalin {} or newer is required to launch (detected: {detected}). Please update your AMD graphics driver first.",
+                    hw.min_amd_driver
+                );
+            }
+            if kind == Kind::Play && !config.launch.graphics_override {
+                let max_tier = crate::presets::Tier::from_id(hw.max_preset)
+                    .unwrap_or(crate::presets::Tier::Low);
+                let tier = crate::presets::resolve_tier(
+                    &config.launch.graphics_preset,
+                    max_tier,
+                    false,
+                );
+                crate::presets::apply_to_launch(tier, &mut config.launch);
+                let enforced = crate::presets::enforced_settings(tier);
+                settings::save(&config.paths.data_dir, &enforced)?;
+            } else if kind == Kind::Play {
+                settings::save(&config.paths.data_dir, &changes)?;
+            }
+        }
         let root = runtime_dir(&config.paths.larp_exe)?;
         let mut first = prepare_command(&config, &root, kind)?;
-        if kind == Kind::Play {
-            settings::save(&config.paths.data_dir, &changes)?;
-        }
         let safe_marker = base.join(SAFE_START_MARKER);
         let recompile_marker = base.join(UPDATE_RECOMPILE_MARKER);
         let safe_start = kind == Kind::Play && safe_marker.is_file();
@@ -683,6 +815,7 @@ impl Runner {
         }
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
+        first.env("LARP_CRASH_DUMP_DIR", &logs);
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -690,6 +823,7 @@ impl Runner {
         let mut output = Output {
             app,
             log,
+            started_at: Instant::now(),
             status: Status {
                 kind,
                 active: true,
@@ -708,11 +842,42 @@ impl Runner {
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
+            let unix_now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let hw = crate::hardware::detect();
+            let vram = hw
+                .vram_bytes
+                .map(|b| format!("{:.1} GB", b as f64 / (1024.0 * 1024.0 * 1024.0)))
+                .unwrap_or_else(|| "?".into());
+            output.log_only(&format!(
+                "==================== SESSION START (unix={unix_now}) ====================\n\
+                 launcher: {} (build {})\n\
+                 hardware: gpu={} (VRAM {}) | cores={} | os={}\n\
+                 options: console={} res={} diag={} async_compute={} lazy_pipelines={} workers={} weather_fix={} mfg={}",
+                env!("CARGO_PKG_VERSION"),
+                env!("VODKA_BUILD_ID"),
+                hw.gpu.as_deref().unwrap_or("unknown"),
+                vram,
+                hw.logical_cores,
+                hw.os,
+                config.launch.console,
+                config.launch.resolution,
+                config.launch.diagnostic_mode,
+                config.launch.async_compute,
+                config.launch.lazy_pipelines,
+                config.launch.subrender_workers,
+                config.launch.weather_fix,
+                config.launch.use_mfg_unlocker,
+            ));
             output.note(format!(
                 "{} • {}",
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
+            if config.launch.diagnostic_mode {
+                output.note("Diagnostic Mode ON: LARP_LOG=info,larp=debug, LARP_D3D12_DRED=1, LARP_D3D12_DEBUG=1, LARP_STALL_S=10, RUST_BACKTRACE=full, minidumps enabled (expect lower FPS).");
+            }
             if !config.launch.custom_env.is_empty() {
                 let pairs = config
                     .launch
@@ -781,6 +946,22 @@ impl Runner {
                     }
                     Ok(report) => {
                         output.status.failed = true;
+                        let exit_summary = match report.exit.code() {
+                            Some(raw) => format!("exit code {raw} ({:#010x})", raw as u32),
+                            None => "terminated without exit code".into(),
+                        };
+                        output.log_only(&format!(
+                            "process failed: {exit_summary}, elapsed={:.1}s, panic={:?}, fault_lines={}",
+                            output.started_at.elapsed().as_secs_f64(),
+                            report.panic,
+                            report.fault.len(),
+                        ));
+                        let crash_tail = read_recent_crash_tail(&root, &config.paths.data_dir);
+                        if !crash_tail.is_empty() {
+                            output.log_only("--- recent crashes.log tail ---");
+                            output.log_only(&crash_tail);
+                            output.log_only("--- end crashes.log tail ---");
+                        }
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
@@ -816,6 +997,8 @@ impl Runner {
         let kind = output.status.kind;
         match kind {
             Kind::Play => {
+                sync_latest_og_shaders(config, root, output)?;
+                ensure!(!self.active.lock().unwrap().cancelled, "Operation canceled");
                 warn_foreign_shaders(config, root, output);
                 ensure_nvprofile(&config.paths.larp_exe, root, output);
                 let update_recompile = recompile_marker.is_file();
@@ -830,11 +1013,16 @@ impl Runner {
                 }
             }
             Kind::Shaders => {
+                sync_latest_og_shaders(config, root, output)?;
+                ensure!(!self.active.lock().unwrap().cancelled, "Operation canceled");
                 warn_foreign_shaders(config, root, output);
                 first
                     .arg("prepare-shaders")
                     .arg(&config.paths.game_dir)
                     .arg("--pipelines");
+                if let Some(workers) = config.launch.pipeline_workers {
+                    first.arg("--jobs").arg(workers.to_string());
+                }
             }
             Kind::Profile => {
                 first.arg("nvprofile");
@@ -866,6 +1054,9 @@ impl Runner {
                 .arg("translate")
                 .arg(&config.paths.game_dir)
                 .arg("--pipelines");
+            if let Some(workers) = config.launch.pipeline_workers {
+                fallback.arg("--jobs").arg(workers.to_string());
+            }
             let mut report = self.execute(fallback, output, false)?;
             report.compatibility_mode = true;
             return Ok(report);
@@ -901,6 +1092,9 @@ impl Runner {
             .arg("prepare-shaders")
             .arg(&config.paths.game_dir)
             .arg("--pipelines");
+        if let Some(workers) = config.launch.pipeline_workers {
+            prepare.arg("--jobs").arg(workers.to_string());
+        }
         let report = self.execute(prepare, output, false);
         output.status.kind = Kind::Play;
         output.status.done = None;
@@ -1506,6 +1700,7 @@ mod tests {
         launch.mip_bias = Some(-0.5);
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
+        launch.pipeline_workers = Some(12);
         fs::create_dir_all(root.join("shader-replace")).unwrap();
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
@@ -1514,7 +1709,14 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_KEPT_MIPS_MB", "LARP_DSTORAGE_CACHE_GB"] {
+        for key in [
+            "LARP_RESOLUTION",
+            "LARP_NO_TEARING",
+            "LARP_MIP_BIAS",
+            "LARP_KEPT_MIPS_MB",
+            "LARP_DSTORAGE_CACHE_GB",
+            "LARP_PIPELINE_WORKERS",
+        ] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {
@@ -1525,18 +1727,20 @@ mod tests {
     #[test]
     fn unmanaged_larp_overrides_pass_through() {
         for key in [
-            "LARP_PIPELINE_WORKERS",
             "LARP_SL_BUFFERS",
             "LARP_RT_FAST_TRACE",
             "LARP_SLFG_NO_CAMERA",
             "LARP_SHADER_OPT",
-            "LARP_NO_MODS",
+            "LARP_MODS_DIR",
         ] {
             assert!(!is_managed_larp_env(key), "{key} is a user override and must not be cleared");
         }
         // (a managed key matches whatever case the variable was set in)
         assert!(is_managed_larp_env("LARP_RESOLUTION"));
         assert!(is_managed_larp_env("LARP_CACHE_DIR"));
+        assert!(is_managed_larp_env("LARP_PIPELINE_WORKERS"));
+        assert!(is_managed_larp_env("LARP_NO_MODS"));
+        assert!(is_managed_larp_env("LARP_SCRIPT_HOOKS"));
     }
 
     #[test]
@@ -1607,5 +1811,47 @@ mod tests {
             .collect();
         assert_eq!(envs.get("LARP_D3D12_DRED").map(String::as_str), Some("1"));
         assert_eq!(envs.get("LARP_PERF_OVERLAY").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn diagnostic_mode_sets_verbose_env_only_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("bin");
+        let game = dir.path().join("game");
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(root.join("shader-replace").join("dummy.dxil"), b"dxil").unwrap();
+        fs::create_dir_all(&game).unwrap();
+        let exe = root.join("vodka.exe");
+        fs::write(&exe, b"").unwrap();
+        fs::write(game.join(GAME_EXE), b"").unwrap();
+
+        let mut config = Config::initial(dir.path());
+        config.paths.game_dir = game;
+        config.paths.larp_exe = exe;
+
+        let normal = prepare_command(&config, &root, Kind::Play).unwrap();
+        let normal_envs: std::collections::HashMap<_, _> = normal
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(normal_envs.get("LARP_LOG").map(String::as_str), Some("info"));
+        assert_eq!(normal_envs.get("RUST_BACKTRACE").map(String::as_str), Some("1"));
+        assert!(!normal_envs.contains_key("LARP_DIAGNOSTIC"));
+        assert!(!normal_envs.contains_key("LARP_D3D12_DRED"));
+        assert!(!normal_envs.contains_key("LARP_D3D12_DEBUG"));
+
+        config.launch.diagnostic_mode = true;
+        let diag = prepare_command(&config, &root, Kind::Play).unwrap();
+        let diag_envs: std::collections::HashMap<_, _> = diag
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(diag_envs.get("LARP_DIAGNOSTIC").map(String::as_str), Some("1"));
+        assert_eq!(diag_envs.get("LARP_LOG").map(String::as_str), Some("info,larp=debug"));
+        assert_eq!(diag_envs.get("LARP_D3D12_DRED").map(String::as_str), Some("1"));
+        assert_eq!(diag_envs.get("LARP_D3D12_DEBUG").map(String::as_str), Some("1"));
+        assert_eq!(diag_envs.get("LARP_STALL_S").map(String::as_str), Some("10"));
+        assert_eq!(diag_envs.get("RUST_BACKTRACE").map(String::as_str), Some("full"));
+        assert!(diag_envs.contains_key("LARP_CRASH_LOG"));
     }
 }

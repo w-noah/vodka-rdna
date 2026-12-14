@@ -139,6 +139,8 @@ struct Facts {
     vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
+    /// AMD Adrenalin driver version (e.g. "26.11.2"), from Windows registry.
+    amd_driver: Option<String>,
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
@@ -186,6 +188,8 @@ fn facts() -> Facts {
                     if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
                         facts.nvidia_driver = Some(nvidia_version(umd as u64));
                     }
+                } else if desc.VendorId == 0x1002 {
+                    facts.amd_driver = crate::hardware::detect_amd_driver(Some(&facts.gpu));
                 }
             }
         }
@@ -362,6 +366,29 @@ fn check_gpu(facts: &Facts) -> Check {
 }
 
 fn check_driver(facts: &Facts) -> Option<Check> {
+    if facts.vendor == 0x1002 {
+        let title = "AMD Adrenalin driver";
+        let min = crate::presets::MIN_AMD_DRIVER_STR;
+        return Some(match facts.amd_driver.as_deref() {
+            Some(ver) if crate::presets::amd_driver_meets_minimum(ver) => {
+                Check::new("driver", title, Status::Ok, format!("Adrenalin {ver} (meets required {min}+)."))
+            }
+            Some(ver) => Check::new(
+                "driver",
+                title,
+                Status::Bad,
+                format!("Adrenalin {ver} is older than required {min}. Update to the latest AMD Adrenalin driver to launch the game."),
+            )
+            .fix("Get latest AMD driver", false, false),
+            None => Check::new(
+                "driver",
+                title,
+                Status::Bad,
+                format!("Could not verify AMD Adrenalin driver version (required: {min}+). Install the latest AMD Adrenalin driver to launch the game."),
+            )
+            .fix("Get latest AMD driver", false, false),
+        });
+    }
     let (major, minor) = facts.nvidia_driver?;
     let title = "NVIDIA driver";
     let detail = format!("Version {major}.{minor:02}.");
@@ -501,12 +528,23 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         audit.vodka_files = files.len();
         return audit;
     }
+    // When the launcher synced shaders from OG VODKA (`shader-pack-manifest.json`
+    // beside `shader-replace/`), treat that manifest's files as the official set so
+    // newer OG VODKA releases are never misclassified as foreign shaders.
+    let manifest_known: Option<std::collections::HashSet<String>> = dir
+        .parent()
+        .and_then(crate::runtimes::read_shader_manifest)
+        .map(|m| m.files.keys().map(|name| name.to_ascii_lowercase()).collect());
     for path in files {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
+        let known = match &manifest_known {
+            Some(set) => set.contains(&lower),
+            None => SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok(),
+        };
+        if known {
             audit.vodka_files += 1;
         } else {
             if lower == ".shader-pack-version" {
@@ -661,8 +699,364 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
+// ---------------------------------------------------------------------------
+// Shader cache speed: Windows Defender exclusions + NVMe SSD storage
+// ---------------------------------------------------------------------------
+
+const DEFENDER_STAMP_FILE: &str = "defender-exclusions.txt";
+
+fn normalize_win_path(path: &str) -> String {
+    let mut s = path.trim().replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
+fn path_is_excluded(target: &str, exclusions: &[String]) -> bool {
+    let target = normalize_win_path(target);
+    if target.is_empty() {
+        return false;
+    }
+    exclusions.iter().any(|raw| {
+        let ex = normalize_win_path(raw);
+        if ex.is_empty() {
+            return false;
+        }
+        if target == ex {
+            return true;
+        }
+        if ex.ends_with('\\') {
+            target.starts_with(&ex)
+        } else {
+            target.starts_with(&ex) && target.as_bytes().get(ex.len()) == Some(&b'\\')
+        }
+    })
+}
+
+fn defender_target_paths(cache_dir: &Path, is_amd: bool) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    if !cache_dir.as_os_str().is_empty() {
+        targets.push(cache_dir.to_owned());
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let amd_cache = local.join("AMD").join("DxCache");
+        if is_amd || amd_cache.is_dir() {
+            targets.push(amd_cache);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    targets.retain(|p| seen.insert(normalize_win_path(&p.to_string_lossy())));
+    targets
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DefenderState {
+    Unavailable,
+    Off,
+    AdminRequired,
+    Exclusions(Vec<String>),
+}
+
+fn parse_defender_output(text: &str) -> DefenderState {
+    let mut on = false;
+    let mut exclusions = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line == "STATE=UNAVAILABLE" {
+            return DefenderState::Unavailable;
+        }
+        if line == "STATE=OFF" {
+            return DefenderState::Off;
+        }
+        if line == "STATE=ON" {
+            on = true;
+            continue;
+        }
+        if line == "ADMIN_REQUIRED" {
+            return DefenderState::AdminRequired;
+        }
+        if let Some(path) = line.strip_prefix("EXCL=") {
+            if !path.is_empty() {
+                exclusions.push(path.to_owned());
+            }
+        }
+    }
+    if on {
+        DefenderState::Exclusions(exclusions)
+    } else {
+        DefenderState::Unavailable
+    }
+}
+
+#[cfg(windows)]
+fn query_defender_state() -> DefenderState {
+    let script = "$ErrorActionPreference='SilentlyContinue'; \
+        $s = Get-MpComputerStatus; \
+        if ($null -eq $s) { Write-Output 'STATE=UNAVAILABLE'; exit 0 }; \
+        if (-not $s.RealTimeProtectionEnabled) { Write-Output 'STATE=OFF'; exit 0 }; \
+        Write-Output 'STATE=ON'; \
+        $p = Get-MpPreference; \
+        if ($null -ne $p -and $null -ne $p.ExclusionPath) { \
+          foreach ($e in $p.ExclusionPath) { \
+            if ($e -like 'N/A:*') { Write-Output 'ADMIN_REQUIRED'; break }; \
+            if ($e) { Write-Output ('EXCL=' + $e) } \
+          } \
+        }";
+    match run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script]) {
+        Some(text) => parse_defender_output(&text),
+        None => DefenderState::Unavailable,
+    }
+}
+
+#[cfg(not(windows))]
+fn query_defender_state() -> DefenderState {
+    DefenderState::Unavailable
+}
+
+fn read_defender_stamp(base: &Path) -> Vec<String> {
+    fs::read_to_string(base.join(DEFENDER_STAMP_FILE))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn record_defender_stamp(base: &Path, paths: &[PathBuf]) {
+    let mut existing = read_defender_stamp(base);
+    for p in paths {
+        let text = p.to_string_lossy().into_owned();
+        if !path_is_excluded(&text, &existing) {
+            existing.push(text);
+        }
+    }
+    let _ = fs::create_dir_all(base);
+    let _ = fs::write(base.join(DEFENDER_STAMP_FILE), existing.join("\n") + "\n");
+}
+
+fn check_defender(facts: &Facts, cache_dir: &Path, base: &Path) -> Check {
+    let title = "Windows Defender cache exclusion";
+    let targets = defender_target_paths(cache_dir, facts.vendor == 0x1002);
+    if targets.is_empty() {
+        return Check::new(
+            "defender",
+            title,
+            Status::Info,
+            "Choose the shader cache folder in Settings → Game & Paths first.",
+        );
+    }
+    let list_text = |paths: &[PathBuf]| -> String {
+        paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+    };
+    match query_defender_state() {
+        DefenderState::Unavailable => Check::new(
+            "defender",
+            title,
+            Status::Info,
+            "Windows Defender was not detected.",
+        ),
+        DefenderState::Off => Check::new(
+            "defender",
+            title,
+            Status::Ok,
+            "Windows Defender real-time protection is off.",
+        ),
+        DefenderState::Exclusions(exclusions) => {
+            let missing: Vec<PathBuf> = targets
+                .iter()
+                .filter(|p| !path_is_excluded(&p.to_string_lossy(), &exclusions))
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                record_defender_stamp(base, &targets);
+                Check::new(
+                    "defender",
+                    title,
+                    Status::Ok,
+                    format!("Excluded from real-time scanning: {}.", list_text(&targets)),
+                )
+            } else {
+                Check::new(
+                    "defender",
+                    title,
+                    Status::Warn,
+                    format!(
+                        "Real-time scanning of ~84,000 cache files slows shader compilation. Not excluded yet: {}.",
+                        list_text(&missing)
+                    ),
+                )
+                .fix("Add Defender exclusions", true, false)
+            }
+        }
+        DefenderState::AdminRequired => {
+            let stamped = read_defender_stamp(base);
+            let missing: Vec<PathBuf> = targets
+                .iter()
+                .filter(|p| !path_is_excluded(&p.to_string_lossy(), &stamped))
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                Check::new(
+                    "defender",
+                    title,
+                    Status::Ok,
+                    format!("Excluded via VODKA launcher: {}.", list_text(&targets)),
+                )
+            } else {
+                Check::new(
+                    "defender",
+                    title,
+                    Status::Warn,
+                    format!(
+                        "Real-time scanning of ~84,000 cache files slows shader compilation. Add exclusions for: {}.",
+                        list_text(&missing)
+                    ),
+                )
+                .fix("Add Defender exclusions", true, false)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DriveStorage {
+    drive: String,
+    bus_type: String,
+    media_type: String,
+    model: String,
+}
+
+fn parse_drive_storage(text: &str) -> Vec<DriveStorage> {
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut parts = line.splitn(4, '|');
+        let Some(letter) = parts.next().map(str::trim).filter(|s| s.len() == 1) else {
+            continue;
+        };
+        let bus_type = parts.next().unwrap_or("").trim().to_owned();
+        let media_type = parts.next().unwrap_or("").trim().to_owned();
+        let model = parts.next().unwrap_or("").trim().to_owned();
+        let drive = format!("{}:", letter.to_ascii_uppercase());
+        if !out.iter().any(|d: &DriveStorage| d.drive == drive) {
+            out.push(DriveStorage { drive, bus_type, media_type, model });
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn query_drive_storage() -> Vec<DriveStorage> {
+    let script = "$ErrorActionPreference='SilentlyContinue'; \
+        Get-Partition | Where-Object DriveLetter | ForEach-Object { \
+          $d = Get-Disk -Number $_.DiskNumber; \
+          $pd = Get-PhysicalDisk | Where-Object DeviceId -eq ([string]$_.DiskNumber) | Select-Object -First 1; \
+          Write-Output ($_.DriveLetter + '|' + $d.BusType + '|' + $pd.MediaType + '|' + $d.FriendlyName) \
+        }";
+    run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script])
+        .map(|text| parse_drive_storage(&text))
+        .unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn query_drive_storage() -> Vec<DriveStorage> {
+    Vec::new()
+}
+
+fn check_cache_drive_with(cache_dir: &Path, drives: &[DriveStorage]) -> Check {
+    let title = "Shader cache drive (NVMe SSD)";
+    if cache_dir.as_os_str().is_empty() {
+        return Check::new(
+            "cachedrive",
+            title,
+            Status::Info,
+            "Choose the shader cache folder in Settings → Game & Paths first.",
+        );
+    }
+    let Some(drive) = extract_drive(&cache_dir.to_string_lossy()) else {
+        return Check::new(
+            "cachedrive",
+            title,
+            Status::Info,
+            "Could not identify the shader cache drive. Place the shader cache on an NVMe SSD for fastest compilation.",
+        );
+    };
+    let nvme_drives: Vec<&str> = drives
+        .iter()
+        .filter(|d| d.bus_type.eq_ignore_ascii_case("nvme"))
+        .map(|d| d.drive.as_str())
+        .collect();
+    let Some(info) = drives.iter().find(|d| d.drive == drive) else {
+        return Check::new(
+            "cachedrive",
+            title,
+            Status::Info,
+            format!("Could not detect storage type for {drive}. Place the shader cache on an NVMe SSD for fastest compilation."),
+        );
+    };
+    let label = if info.model.is_empty() {
+        drive.clone()
+    } else {
+        format!("{drive} · {}", info.model)
+    };
+    if info.bus_type.eq_ignore_ascii_case("nvme") {
+        Check::new(
+            "cachedrive",
+            title,
+            Status::Ok,
+            format!("{label} is an NVMe SSD — ideal for compiling and loading ~84,000 shader cache files."),
+        )
+    } else if info.media_type.eq_ignore_ascii_case("hdd") {
+        let hint = if nvme_drives.is_empty() {
+            "Move the shader cache to an SSD or NVMe SSD.".to_owned()
+        } else {
+            format!("Move the shader cache to an NVMe SSD ({}).", nvme_drives.join(", "))
+        };
+        Check::new(
+            "cachedrive",
+            title,
+            Status::Bad,
+            format!("{label} is a mechanical HDD, which makes shader compilation very slow. {hint}"),
+        )
+        .fix("Choose NVMe cache folder", false, false)
+    } else if info.media_type.eq_ignore_ascii_case("ssd") {
+        if nvme_drives.is_empty() {
+            Check::new(
+                "cachedrive",
+                title,
+                Status::Ok,
+                format!("{label} is an SSD (no NVMe SSD detected on this PC)."),
+            )
+        } else {
+            let bus = if info.bus_type.is_empty() { "SATA" } else { info.bus_type.as_str() };
+            Check::new(
+                "cachedrive",
+                title,
+                Status::Warn,
+                format!(
+                    "{label} is a {bus} SSD. Moving the shader cache to an NVMe SSD ({}) speeds up compiling ~84,000 cache files.",
+                    nvme_drives.join(", ")
+                ),
+            )
+            .fix("Choose NVMe cache folder", false, false)
+        }
+    } else {
+        Check::new(
+            "cachedrive",
+            title,
+            Status::Info,
+            format!("{label} (bus: {}, media: {}). Place the shader cache on an NVMe SSD for fastest compilation.", info.bus_type, info.media_type),
+        )
+    }
+}
+
+fn check_cache_drive(cache_dir: &Path) -> Check {
+    let drives = query_drive_storage();
+    check_cache_drive_with(cache_dir, &drives)
+}
+
 /// Every check, for the launcher's config and the settings it read.
-pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
+pub fn run_checks(config: &Config, root: &Path, base: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
     let exe = &config.paths.larp_exe;
@@ -673,6 +1067,8 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_nvprofile(&facts, exe, root));
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
+    checks.push(check_defender(&facts, &config.paths.cache_dir, base));
+    checks.push(check_cache_drive(&config.paths.cache_dir));
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
@@ -682,7 +1078,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
 }
 
 /// Applies the system fix of check `id` (the preset is the frontend's).
-pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
+pub fn apply(id: &str, config: &Config, root: &Path, base: &Path) -> Result<String> {
     let exe = &config.paths.larp_exe;
     match id {
         "pagefile" => {
@@ -713,6 +1109,24 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 bail!("Windows refused the GPU preference.");
             }
             Ok("vodka.exe now runs on the High performance GPU.".into())
+        }
+        "defender" => {
+            let targets = defender_target_paths(&config.paths.cache_dir, facts().vendor == 0x1002);
+            if targets.is_empty() {
+                bail!("Choose the shader cache folder in Settings → Game & Paths first.");
+            }
+            if !config.paths.cache_dir.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(&config.paths.cache_dir);
+            }
+            let mut cmds = vec!["$ErrorActionPreference='Stop'".to_owned()];
+            for p in &targets {
+                let quoted = p.to_string_lossy().replace('\'', "''");
+                cmds.push(format!("Add-MpPreference -ExclusionPath '{quoted}'"));
+            }
+            elevated_powershell(&cmds.join("; "))?;
+            record_defender_stamp(base, &targets);
+            let joined = targets.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+            Ok(format!("Added Windows Defender exclusions for: {joined}."))
         }
         "shaders" => {
             let dir = resolve_shader_replace_dir(config, root)
@@ -956,7 +1370,7 @@ mod tests {
         assert_eq!(dirty.fix, Some("Remove foreign shaders"));
         assert!(dirty.detail.contains("Victory"), "{}", dirty.detail);
 
-        let msg = apply("shaders", &cfg, temp.path()).unwrap();
+        let msg = apply("shaders", &cfg, temp.path(), temp.path()).unwrap();
         assert!(msg.contains("Removed 2"), "{msg}");
         assert!(dir.join(shipped).is_file(), "VODKA's shipped file must remain");
         assert!(!dir.join(".shader-pack-version").exists());
@@ -964,5 +1378,48 @@ mod tests {
 
         let after = check_shader_replace(&cfg, temp.path());
         assert_eq!(after.status, Status::Ok);
+    }
+
+    #[test]
+    fn defender_exclusion_matching_and_parsing_work() {
+        let excl = vec![
+            r"C:\Users\Alice\AppData\Roaming\app.vglalala.vodka-rdna\".to_owned(),
+            r"D:\".to_owned(),
+        ];
+        assert!(path_is_excluded(r"c:\users\alice\appdata\roaming\app.vglalala.vodka-rdna\cache", &excl));
+        assert!(path_is_excluded(r"C:/Users/Alice/AppData/Roaming/app.vglalala.vodka-rdna", &excl));
+        assert!(path_is_excluded(r"D:\Games\cache", &excl));
+        assert!(!path_is_excluded(r"C:\Users\Alice\AppData\Roaming\app.vglalala.vodka-rdna-other", &excl));
+        assert!(!path_is_excluded(r"E:\cache", &excl));
+
+        assert_eq!(parse_defender_output("STATE=OFF\n"), DefenderState::Off);
+        assert_eq!(parse_defender_output("STATE=ON\nADMIN_REQUIRED\n"), DefenderState::AdminRequired);
+        assert_eq!(
+            parse_defender_output("STATE=ON\nEXCL=C:\\Cache\nEXCL=D:\\AMD\\DxCache\n"),
+            DefenderState::Exclusions(vec!["C:\\Cache".into(), "D:\\AMD\\DxCache".into()])
+        );
+    }
+
+    #[test]
+    fn cache_drive_detects_nvme_sata_and_hdd() {
+        let drives = parse_drive_storage(
+            "C|NVMe|SSD|Lexar SSD ARES 2TB\n\
+             E|SATA|SSD|Samsung 870 EVO\n\
+             F|SATA|HDD|WDC WD40EZAZ\n",
+        );
+        assert_eq!(drives.len(), 3);
+
+        let nvme = check_cache_drive_with(Path::new(r"C:\vodka\cache"), &drives);
+        assert_eq!(nvme.status, Status::Ok);
+        assert!(nvme.fix.is_none());
+
+        let sata = check_cache_drive_with(Path::new(r"E:\vodka\cache"), &drives);
+        assert_eq!(sata.status, Status::Warn);
+        assert_eq!(sata.fix, Some("Choose NVMe cache folder"));
+        assert!(sata.detail.contains("C:"));
+
+        let hdd = check_cache_drive_with(Path::new(r"F:\vodka\cache"), &drives);
+        assert_eq!(hdd.status, Status::Bad);
+        assert_eq!(hdd.fix, Some("Choose NVMe cache folder"));
     }
 }

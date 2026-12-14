@@ -1930,14 +1930,14 @@ pub(crate) fn left_out_on_amd(hash: &str) -> bool {
 static GLASS_SAFE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Records whether the AMD host's `device` id is an RDNA 3 discrete card
-/// (`0x7440`-`0x74FF`: Navi 31-33). RDNA 2 (`0x73A0`-`0x743F`) faults in
-/// `amdxc64` on `cad3ecfdcdcf2a7d` (#41, #47).
+/// (`0x7440`-`0x74FF` plus RX 7600M XT `0x73F0`: Navi 31-33). RDNA 2 (`0x73A0`-`0x743F`)
+/// faults in `amdxc64` on `cad3ecfdcdcf2a7d` (#41, #47).
 pub fn set_glass_safe_device(device: u32) {
     GLASS_SAFE.store(glass_safe_device(device), std::sync::atomic::Ordering::Relaxed);
 }
 
 fn glass_safe_device(device: u32) -> bool {
-    matches!(device, 0x7440..=0x74FF)
+    device == 0x73F0 || matches!(device, 0x7440..=0x74FF)
 }
 
 /// Whether one of `shaders` is left out on an AMD card ([`left_out_on_amd`]).
@@ -2467,6 +2467,7 @@ mod tests {
         assert!(glass_safe_device(0x744C)); // RX 7900 XTX (Navi 31)
         assert!(glass_safe_device(0x747E)); // RX 7800 XT (Navi 32)
         assert!(glass_safe_device(0x7480)); // RX 7600 (Navi 33)
+        assert!(glass_safe_device(0x73F0)); // RX 7600M XT (Navi 33)
         assert!(!glass_safe_device(0x73BF)); // RX 6800/6900 XT (Navi 21, #47)
         assert!(!glass_safe_device(0x73DF)); // RX 6700 XT (Navi 22, #41)
         assert!(!glass_safe_device(0x743F)); // RX 6500 XT (Navi 24)

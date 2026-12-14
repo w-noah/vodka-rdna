@@ -1970,6 +1970,13 @@ fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize) {
 /// bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// How many windows outside buffers are alive now (4 MiB of the PC's memory
+/// or the card's each), for the card memory summary in every build: a slot
+/// that shows one keeps it, so a long run's lines show whether they pile up.
+pub(crate) fn loose_windows() -> usize {
+    LOOSE.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// For the memory line: the windows let go since the start and their
 /// bytes, and of the bytes of the windows alive, how many lie between the
 /// lowest and the highest address ever asked for in each.

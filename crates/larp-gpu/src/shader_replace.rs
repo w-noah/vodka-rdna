@@ -201,16 +201,36 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+// iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
+// RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
+// null slot and shared constant-buffer view from view_heap_layout.hlsli.
+const FACE_RIG: ReplacementKey = (ReplacementHash(0x0aa7_9340_9479_4dbf), "compute");
+
+fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u32) -> bool {
+    amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
+}
+
+fn active_key(key: ReplacementKey) -> bool {
+    if key == FACE_RIG {
+        return face_rig_supported(
+            larp_shader::emit::host_is_amd(),
+            crate::host::on_wine(),
+            larp_shader::emit::host_max_wave(),
+            larp_shader::emit::view_heap_limit(),
+            larp_shader::emit::heap_view_slot(),
+        );
+    }
+    true
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    // CS_FormulaOperation embeds the portable heap's null and constant-buffer slots.
-    if hash == "0aa7934094794dbf" && stage == "compute"
-        && !matches!(larp_shader::emit::view_heap_limit(), 0 | 999_999)
-    {
+    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+    let key = (ReplacementHash::parse(hash)?, stage);
+    if !active_key(key) {
         return None;
     }
-    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(ReplacementHash::parse(hash)?, stage))
+    files().get(&key)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -225,53 +245,59 @@ fn files() -> &'static HashMap<ReplacementKey, File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
+fn identity_of(files: &HashMap<ReplacementKey, File>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    // A replacement for another adapter must not change even the file count.
+    let mut keys: Vec<&ReplacementKey> = files.keys().filter(|k| active_key(**k)).collect();
+    keys.sort_unstable_by_key(|k| (k.0.0, k.1));
+    hash.update(&(keys.len() as u64).to_le_bytes());
+    for key in keys {
+        let file = &files[key];
+        hash.update(&key.0.0.to_le_bytes());
+        hash.update(&(key.1.len() as u64).to_le_bytes());
+        hash.update(key.1.as_bytes());
+        hash.update(&(file.bytes.len() as u64).to_le_bytes());
+        hash.update(&file.bytes);
+        hash.update(&[u8::from(file.heap)]);
+        hash.update(&(file.views.len() as u64).to_le_bytes());
+        for v in &file.views {
+            hash.update(&v.slot.to_le_bytes());
+            hash.update(&v.dword.to_le_bytes());
+            hash.update(&[u8::from(v.positions)]);
+        }
+        match &file.interface {
+            Some(iface) => {
+                hash.update(&[1]);
+                hash.update(&[u8::from(iface.group_base.is_some())]);
+                hash.update(&iface.group_base.unwrap_or(0).to_le_bytes());
+                hash.update(&[u8::from(iface.strides)]);
+                hash.update(&(iface.samplers.len() as u64).to_le_bytes());
+                for (words, cmp) in &iface.samplers {
+                    for w in words {
+                        hash.update(&w.to_le_bytes());
+                    }
+                    hash.update(&[u8::from(*cmp)]);
+                }
+            }
+            None => {
+                hash.update(&[0]);
+            }
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
 /// A deterministic digest of every active shader replacement (bytes, `.views`,
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
     static IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
     *IDENTITY.get_or_init(|| {
-        let mut hash = blake3::Hasher::new();
         let Some(Ok(files)) = FOLDER.get() else {
+            let mut hash = blake3::Hasher::new();
             hash.update(b"no shader replacements");
             return *hash.finalize().as_bytes();
         };
-        let mut keys: Vec<&ReplacementKey> = files.keys().collect();
-        keys.sort_unstable_by_key(|k| (k.0.0, k.1));
-        hash.update(&(keys.len() as u64).to_le_bytes());
-        for key in keys {
-            let file = &files[key];
-            hash.update(&key.0.0.to_le_bytes());
-            hash.update(&(key.1.len() as u64).to_le_bytes());
-            hash.update(key.1.as_bytes());
-            hash.update(&(file.bytes.len() as u64).to_le_bytes());
-            hash.update(&file.bytes);
-            hash.update(&[u8::from(file.heap)]);
-            hash.update(&(file.views.len() as u64).to_le_bytes());
-            for v in &file.views {
-                hash.update(&v.slot.to_le_bytes());
-                hash.update(&v.dword.to_le_bytes());
-                hash.update(&[u8::from(v.positions)]);
-            }
-            match &file.interface {
-                Some(iface) => {
-                    hash.update(&[1]);
-                    hash.update(&[u8::from(iface.group_base.is_some())]);
-                    hash.update(&iface.group_base.unwrap_or(0).to_le_bytes());
-                    hash.update(&[u8::from(iface.strides)]);
-                    hash.update(&(iface.samplers.len() as u64).to_le_bytes());
-                    for (words, cmp) in &iface.samplers {
-                        for w in words {
-                            hash.update(&w.to_le_bytes());
-                        }
-                        hash.update(&[u8::from(*cmp)]);
-                    }
-                }
-                None => {
-                    hash.update(&[0]);
-                }
-            }
-        }
-        *hash.finalize().as_bytes()
+        identity_of(files)
     })
 }
 
@@ -956,7 +982,43 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplacementHash, key, retired};
+    use super::{FACE_RIG, File, ReplacementHash, active_key, face_rig_supported, identity_of, key, retired};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    #[test]
+    fn facial_rig_requires_wave64_on_wine_and_the_portable_heap_layout() {
+        assert!(face_rig_supported(true, true, 64, 999_999, 606_783));
+        for (amd, wine, wave, null, heap_view) in [
+            (false, true, 64, 999_999, 606_783),
+            (true, false, 64, 999_999, 606_783),
+            (true, true, 32, 999_999, 606_783),
+            (true, true, 0, 999_999, 606_783),
+            (true, true, 64, 0, 1),
+            (true, true, 64, 2_097_151, 1_703_935),
+            (true, true, 64, 999_999, 606_782),
+        ] {
+            assert!(!face_rig_supported(amd, wine, wave, null, heap_view));
+        }
+    }
+
+    #[test]
+    fn inactive_facial_rig_does_not_change_identity() {
+        let dummy = |byte| File {
+            path: PathBuf::new(),
+            bytes: vec![byte],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+        };
+        let other = (ReplacementHash(0x1111_2222_3333_4444), "pixel");
+        let mut files = HashMap::from([(other, dummy(1))]);
+        let without_face = identity_of(&files);
+        files.insert(FACE_RIG, dummy(9));
+        assert_eq!(identity_of(&files) != without_face, active_key(FACE_RIG));
+    }
 
     #[test]
     fn retired_replacements_match_whole_names_only() {

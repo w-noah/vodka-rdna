@@ -34,7 +34,7 @@ export const pathFields: PathFieldMeta[] = [
     key: 'cacheDir',
     label: 'Shader Cache Directory',
     shortLabel: 'Cache',
-    help: 'Compiled shaders and pipeline cache',
+    help: 'Compiled shaders and pipeline cache (NVMe SSD recommended; exclude in Windows Defender via PC Setup)',
   },
   {
     key: 'bindings',
@@ -214,9 +214,24 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'pipelineWorkers',
+    label: 'Shader Compilation Threads',
+    description: 'Worker threads for shader and pipeline compilation (LARP_PIPELINE_WORKERS, 1–32). Leave blank for Auto (capped at 8 on AMD). Higher values compile faster on multi-core CPUs with 32+ GB RAM, but use more memory.',
+    control: 'integer',
+    min: 1,
+    max: 32,
+    placeholder: 'Auto',
+  },
+  {
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
-    description: 'Prepare compute and previously used graphics pipelines during loading. Unseen graphics can still stutter on first use. Leave off for full preloading.',
+    description: 'Enabled by default: compiles compute and previously used graphics pipelines during loading, and compiles unseen graphics pipelines on demand. Turn Off to precompile all ~84,000 pipelines upfront.',
+    control: 'toggle',
+  },
+  {
+    key: 'diagnosticMode',
+    label: 'Diagnostic Mode (Verbose Crash Logging)',
+    description: 'Captures maximum debug info for troubleshooting crashes (debug logs, full D3D12 DRED breadcrumbs & page faults, D3D12 Debug Layer, 10s stall stack dumps, full backtraces, and crash minidumps). Significantly lowers FPS — turn off after reproducing the issue.',
     control: 'toggle',
   },
   {
@@ -324,6 +339,7 @@ export interface KeybindActionMeta {
   label: string
   pad: string
   description: string
+  singleKey?: boolean
 }
 
 export interface KeybindGroupMeta {
@@ -356,20 +372,20 @@ export const keybindGroups: KeybindGroupMeta[] = [
   {
     title: 'Native PC Actions',
     actions: [
-      { key: 'Headlights', label: 'Headlights', pad: 'Native', description: 'Toggles vehicle headlights without ducking (H by default).' },
-      { key: 'QuickThrow', label: 'Quick Throw / Detonate', pad: 'Native', description: 'Throws equipped throwable while aiming and detonates explosives (G by default).' },
-      { key: 'SwitchShoulder', label: 'Swap Camera Shoulder', pad: 'Native', description: 'Swaps left/right aiming shoulder without jumping (X by default).' },
-      { key: 'Dive', label: 'Dive Underwater', pad: 'Native', description: 'Dives underwater while swimming (Ctrl by default).' },
-      { key: 'VehicleAim', label: 'Drive-By Aim', pad: 'Native', description: 'Aims from cars and boats without braking or opening the Weapon Wheel (RMB by default).' },
+      { key: 'Headlights', label: 'Headlights', pad: 'Native', singleKey: true, description: 'Toggles vehicle headlights without ducking (H by default).' },
+      { key: 'QuickThrow', label: 'Quick Throw / Detonate', pad: 'Native', singleKey: true, description: 'Throws equipped throwable while aiming and detonates explosives (G by default).' },
+      { key: 'SwitchShoulder', label: 'Swap Camera Shoulder', pad: 'Native', singleKey: true, description: 'Swaps left/right aiming shoulder without jumping (X by default).' },
+      { key: 'Dive', label: 'Dive Underwater', pad: 'Native', singleKey: true, description: 'Dives underwater while swimming (Ctrl by default).' },
+      { key: 'VehicleAim', label: 'Drive-By Aim', pad: 'Native', singleKey: true, description: 'Aims from cars and boats without braking or opening the Weapon Wheel (RMB by default).' },
       { key: 'Focus', label: 'Focus / Special Ability', pad: 'LS+RS', description: 'Single-button Focus / Special trigger (CapsLock or Mouse4 by default).' },
     ],
   },
   {
     title: 'Vehicles & Aircraft',
     actions: [
-      { key: 'Handbrake', label: 'Handbrake', pad: 'Car A', description: 'Car handbrake while driving; Space stays Jump on foot and boats.' },
-      { key: 'AircraftYawLeft', label: 'Aircraft Yaw Left', pad: 'Air X', description: 'Rudder yaw left while flying planes, helicopters, or blimps (Q by default).' },
-      { key: 'AircraftYawRight', label: 'Aircraft Yaw Right', pad: 'Air B', description: 'Rudder yaw right while flying planes, helicopters, or blimps (E by default).' },
+      { key: 'Handbrake', label: 'Handbrake', pad: 'Car A', singleKey: true, description: 'Car handbrake while driving; Space stays Jump on foot and boats.' },
+      { key: 'AircraftYawLeft', label: 'Aircraft Yaw Left', pad: 'Air X', singleKey: true, description: 'Rudder yaw left while flying planes, helicopters, or blimps (Q by default).' },
+      { key: 'AircraftYawRight', label: 'Aircraft Yaw Right', pad: 'Air B', singleKey: true, description: 'Rudder yaw right while flying planes, helicopters, or blimps (E by default).' },
     ],
   },
   {
@@ -379,7 +395,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
       { key: 'MoveDown', label: 'Move Backward / Brake', pad: 'LS Down', description: 'Walk backward or brake/reverse vehicles.' },
       { key: 'MoveLeft', label: 'Move Left / Steer Left', pad: 'LS Left', description: 'Strafe or steer left.' },
       { key: 'MoveRight', label: 'Move Right / Steer Right', pad: 'LS Right', description: 'Strafe or steer right.' },
-      { key: 'Sprint', label: 'Auto-Sprint Key (Optional)', pad: 'Sprint', description: 'Optional extra auto-sprint key (Shift already sprints via LS on GTA VI Default, or via A on Classic).' },
+      { key: 'Sprint', label: 'Auto-Sprint Key (Optional)', pad: 'Sprint', description: 'Optional extra auto-sprint key (Shift already sprints via A on GTA V / Classic default, or via LS on GTA VI Standard).' },
     ],
   },
   {
@@ -387,13 +403,13 @@ export const keybindGroups: KeybindGroupMeta[] = [
     actions: [
       { key: 'RT', label: 'Fire / Attack', pad: 'RT', description: 'Primary trigger (shoot on foot, fire in vehicles).' },
       { key: 'LT', label: 'Aim / Brake', pad: 'LT', description: 'Left trigger (aim on foot, cinematic speed down).' },
-      { key: 'A', label: 'Jump / Confirm', pad: 'A', description: 'Space jumps/climbs on GTA VI Default; Enter confirms menus (Shift on Classic).' },
-      { key: 'B', label: 'Crouch / Cancel', pad: 'B', description: 'Ctrl crouches on GTA VI Default; Backspace goes back in menus (R on Classic).' },
-      { key: 'X', label: 'Reload / Melee', pad: 'X', description: 'R reloads/melee on GTA VI Default, or Auto Drive (Space on Classic).' },
+      { key: 'A', label: 'Sprint / Confirm', pad: 'A', description: 'Shift sprints/runs on GTA V (Classic) default; Enter confirms menus (Space jumps on GTA VI Standard).' },
+      { key: 'B', label: 'Reload / Cancel', pad: 'B', description: 'R reloads on GTA V (Classic) default; Backspace goes back in menus (Ctrl crouches on GTA VI Standard).' },
+      { key: 'X', label: 'Jump / Melee', pad: 'X', description: 'Space jumps/climbs/boat jumps on GTA V (Classic) default, or Auto Drive (R reloads on GTA VI Standard).' },
       { key: 'Y', label: 'Enter / Exit Vehicle', pad: 'Y', description: 'Enter, hijack, or exit vehicles.' },
       { key: 'LB', label: 'Weapon Wheel', pad: 'LB', description: 'Hold Tab for Weapon Wheel (mouse selects; scroll cycles items).' },
       { key: 'RB', label: 'Cover / Car Fire', pad: 'RB', description: 'Take cover on foot or fire from vehicles.' },
-      { key: 'LS', label: 'Sprint / Horn / Gear', pad: 'LS', description: 'Shift sprints on GTA VI Default; horn in cars, landing gear in aircraft (Ctrl on Classic).' },
+      { key: 'LS', label: 'Crouch / Horn / Gear', pad: 'LS', description: 'Ctrl crouches on GTA V (Classic) default; horn in cars, landing gear in aircraft (Shift sprints on GTA VI Standard).' },
       { key: 'RS', label: 'Look Behind', pad: 'RS', description: 'Look behind on foot and in vehicles (C or Middle Click).' },
     ],
   },
@@ -412,7 +428,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
     title: 'Minigame Right-Stick Controls',
     collapsible: true,
     actions: [
-      { key: 'RightStickMouse', label: 'Hold for Mouse Right-Stick', pad: '360° RS', description: 'Hold Alt to steer the 360° Right Stick with mouse during hotwiring, lockpicking, or fishing (auto-activates in detected minigames).' },
+      { key: 'RightStickMouse', label: 'Hold for Mouse Right-Stick', pad: '360° RS', singleKey: true, description: 'Hold Alt to steer the 360° Right Stick with mouse during hotwiring, lockpicking, or fishing (auto-activates in detected minigames).' },
       { key: 'LookUp', label: 'Right Stick Up', pad: 'RS Up', description: 'Keyboard Right Stick up fallback (I by default).' },
       { key: 'LookDown', label: 'Right Stick Down', pad: 'RS Down', description: 'Keyboard Right Stick down fallback (K by default).' },
       { key: 'LookLeft', label: 'Right Stick Left', pad: 'RS Left', description: 'Keyboard Right Stick left fallback (J by default).' },
@@ -471,11 +487,13 @@ export const upscalingTabFields: string[] = [
 
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'overlayLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
+export const shaderCompileFields: string[] = ['pipelineWorkers', 'lazyPipelines']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
   'asyncCompute',
+  'pipelineWorkers',
   'lazyPipelines',
   'subrenderWorkers',
   'mipBias',
@@ -490,7 +508,7 @@ export const advancedEngineFields: string[] = [
   'sync_interval',
 ]
 
-export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
+export const advancedOverrideFields: string[] = ['diagnosticMode', 'mfgUnlocker', 'ultimateEdition', 'viceCityPack']
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
@@ -669,4 +687,9 @@ export const icons = {
   winMax: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg>`,
   winRestore: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><rect x="3.2" y="5" width="7.8" height="7.8" rx="1"/><path d="M5.5 5V3.8a1 1 0 0 1 1-1h5.8a1 1 0 0 1 1 1v5.8a1 1 0 0 1-1 1H11"/></svg>`,
   winClose: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>`,
+  mods: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.2 2.4a1.6 1.6 0 1 1 3.2 0v.8h2.4a1.2 1.2 0 0 1 1.2 1.2v2.4h.8a1.6 1.6 0 1 1 0 3.2H13v2.4a1.2 1.2 0 0 1-1.2 1.2H9.4v-.8a1.6 1.6 0 1 0-3.2 0v.8H3.8a1.2 1.2 0 0 1-1.2-1.2V10h.8a1.6 1.6 0 1 0 0-3.2h-.8V4.4a1.2 1.2 0 0 1 1.2-1.2h2.4v-.8Z"/></svg>`,
+  warning: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 14 13H2L8 2.2Z"/><path d="M8 6.2v3.3"/><circle cx="8" cy="11.2" r=".6" fill="currentColor" stroke="none"/></svg>`,
+  plus: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>`,
+  trash: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.8 4.4h10.4M6.2 4.4V3.1a.9.9 0 0 1 .9-.9h1.8a.9.9 0 0 1 .9.9v1.3M4.4 4.4l.6 8.3a1.1 1.1 0 0 0 1.1 1h3.8a1.1 1.1 0 0 0 1.1-1l.6-8.3"/></svg>`,
+  guide: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="2" width="10" height="12" rx="1.4"/><path d="M5.6 5.4h4.8M5.6 8h4.8M5.6 10.6h3"/></svg>`,
 }

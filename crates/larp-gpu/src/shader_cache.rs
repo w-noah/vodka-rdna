@@ -160,6 +160,23 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
     hash.update(&norm);
 }
 
+// Shared by the translation cache and the warm pipeline manifest.
+// Include the *effective* kill policy and RDNA 2 flag, which vary by Radeon
+// generation even when the environment is identical.
+pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
+    if larp_shader::emit::host_is_amd() {
+        hash.update(b"amd");
+        // RDNA 2 needs per-lane descriptor indices in one additional program,
+        // even if a kill-policy override makes both generations look identical.
+        hash.update(&[u8::from(larp_shader::emit::host_is_rdna2())]);
+        if let Some(value) = larp_shader::emit::kills_go_on_key() {
+            hash.update(b"LARP_KILLS_GO_ON=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
+    }
+}
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -188,10 +205,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        // And whether it is AMD's. Nothing for other hosts: their entries stay.
-        if larp_shader::emit::host_is_amd() {
-            hash.update(b"amd");
-        }
+        hash_amd_settings(&mut hash);
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
@@ -204,15 +218,6 @@ fn build() -> &'static [u8; 32] {
             if let Some(value) = std::env::var_os(name) {
                 hash.update(value.as_encoded_bytes());
             }
-            hash.update(&[0]);
-        }
-        // And `LARP_KILLS_GO_ON` as it comes out (larp #3535; not among the switches above):
-        // which of the programs `LARP_NO_LIVE_QUADS` takes have every lane go on past the kill
-        // (an AMD card's default but on RDNA 2), nothing where it takes no program: on another
-        // host, on RDNA 2 unset, and with `LARP_NO_LIVE_QUADS` off.
-        if let Some(value) = larp_shader::emit::kills_go_on_key() {
-            hash.update(b"LARP_KILLS_GO_ON=");
-            hash.update(value.as_bytes());
             hash.update(&[0]);
         }
         // And which clean-up passes ran over the translated code.

@@ -2095,6 +2095,28 @@ pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
+/// The textures made for placed views ([`PLACED_TEXTURES`], kept for the
+/// run): how many, how many of them have a host copy, and those copies'
+/// bytes by the title's footprint. For the card memory summary, in every
+/// build: this table only grows, and the line shows by how much.
+pub(crate) fn placed_census() -> [u64; 3] {
+    let placed: Vec<usize> = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .copied()
+        .collect();
+    let mut out = [placed.len() as u64, 0, 0];
+    for p in placed {
+        let r = resource(p as This);
+        if r.host.made.get().is_some() {
+            out[1] += 1;
+            out[2] += footprint(&r.desc).map_or(0, |f| f.size);
+        }
+    }
+    out
+}
+
 /// The host GPU's copy of a title resource, if it has one: made now if
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.

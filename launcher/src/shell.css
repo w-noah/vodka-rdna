@@ -1482,3 +1482,215 @@ select:disabled {
   color: var(--ok);
   border-color: color-mix(in srgb, var(--ok) 45%, transparent);
 }
+
+/* ---------------------------------------------------------------------------
+ * Mods
+ * ------------------------------------------------------------------------ */
+
+.mods-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.mods-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: var(--r);
+  background: var(--raise);
+  flex-wrap: wrap;
+}
+
+.mods-master-wrap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mods-master-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mods-master-copy strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.mods-master-copy small {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.mods-warn-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  border-radius: var(--r-in);
+  background: color-mix(in srgb, var(--warn) 14%, var(--raise));
+  border: 1px solid color-mix(in srgb, var(--warn) 34%, transparent);
+  color: var(--fg);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.mods-warn-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--warn);
+}
+
+.mods-warn-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.mods-info-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px;
+  font-size: 12px;
+  color: var(--fg-muted);
+  line-height: 1.45;
+}
+
+.mods-info-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.mods-info-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.mods-guide-card {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mods-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.mods-guide-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--fg-muted);
+  line-height: 1.5;
+}
+
+.mods-guide-list strong {
+  color: var(--fg);
+}
+
+.mods-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 40px 24px 36px;
+  border-radius: var(--radius-md);
+  background: var(--raise);
+}
+
+.mods-empty-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: var(--r);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--accent) 16%, var(--well));
+  color: var(--accent);
+  margin-bottom: 16px;
+}
+
+.mods-empty-icon svg {
+  width: 26px;
+  height: 26px;
+}
+
+.mods-empty-title {
+  margin: 0 0 8px;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--fg);
+}
+
+.mods-empty-desc {
+  margin: 0 0 22px;
+  max-width: 560px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--fg-muted);
+}
+
+.mods-empty-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mod-row.is-disabled .runtime-info {
+  opacity: 0.62;
+}
+
+.mod-remove-btn:hover {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+}
+
+.mods-dropzone {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  padding: 20px 16px;
+  border-radius: var(--r);
+  border: 1.5px dashed var(--border-strong);
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+
+.mods-dropzone svg {
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+}
+
+.mods-dropzone:hover,
+.mods-dropzone.is-drag-over {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--raise));
+  color: var(--fg);
+}

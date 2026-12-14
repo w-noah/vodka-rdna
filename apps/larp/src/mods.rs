@@ -55,8 +55,39 @@ fn load_library(path: &Path) -> Result<(), u32> {
     }
 }
 
+/// Loads a script hook DLL kept in its own folder with `LOAD_WITH_ALTERED_SEARCH_PATH`,
+/// so sibling DLLs and plugins beside it resolve from its own directory first.
+#[cfg(windows)]
+fn load_script_hook_library(path: &Path) -> Result<(), u32> {
+    use std::os::windows::ffi::OsStrExt;
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            name: *const u16,
+            file: *mut std::ffi::c_void,
+            flags: u32,
+        ) -> *mut std::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated UTF-16 absolute path; handle stays loaded for the process.
+    let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    if handle.is_null() {
+        // SAFETY: plain query of this thread's last error.
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(not(windows))]
 fn load_library(_path: &Path) -> Result<(), u32> {
+    Err(0)
+}
+
+#[cfg(not(windows))]
+fn load_script_hook_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
@@ -222,8 +253,25 @@ fn unlisted_resolution() -> Option<(u32, u32)> {
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 
-/// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
-/// `LARP_NO_MODS=1`.
+/// Script hook DLLs configured via `LARP_SCRIPT_HOOKS` (OS path-list, kept in
+/// their own folders and loaded with `LOAD_WITH_ALTERED_SEARCH_PATH`).
+fn parse_script_hooks(raw: &std::ffi::OsStr) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut hooks = Vec::new();
+    for path in std::env::split_paths(raw) {
+        if path.as_os_str().is_empty() || !has_ext(&path, "dll") {
+            continue;
+        }
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            hooks.push(path);
+        }
+    }
+    hooks
+}
+
+/// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]) and any
+/// script hooks in `LARP_SCRIPT_HOOKS`, unless `LARP_NO_MODS=1`.
 pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
@@ -258,6 +306,26 @@ pub fn load_mods() {
             eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
         }
     });
+    if let Some(raw) = std::env::var_os("LARP_SCRIPT_HOOKS").filter(|v| !v.is_empty()) {
+        for hook in parse_script_hooks(&raw) {
+            if !hook.is_file() {
+                tracing::warn!(path = %hook.display(), "script hook missing");
+                eprintln!("Script hook {} not found: skipping.", hook.display());
+                continue;
+            }
+            let name = file_stem(&hook);
+            match load_script_hook_library(&hook) {
+                Ok(()) => {
+                    tracing::info!(hook_name = %name, path = %hook.display(), "script hook loaded");
+                    eprintln!("Script hook {name} loaded ({}).", hook.display());
+                }
+                Err(code) => {
+                    tracing::warn!(hook_name = %name, path = %hook.display(), error = code, "script hook failed to load");
+                    eprintln!("Script hook {name} did not load (Windows error {code}): running without it.");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -321,5 +389,12 @@ mod tests {
             events,
             vec![ModEvent::Failed("m/ViceHook.dll".into(), 126), ModEvent::Loaded("m/x.asi".into())]
         );
+    }
+
+    #[test]
+    fn parse_script_hooks_dedups_and_keeps_only_dlls() {
+        let joined = std::env::join_paths(["C:/hooks/ViceHook.dll", "C:/hooks/vicehook.dll", "C:/hooks/readme.txt", "D:/other/loader.DLL"]).unwrap();
+        let hooks = super::parse_script_hooks(&joined);
+        assert_eq!(hooks, vec![PathBuf::from("C:/hooks/ViceHook.dll"), PathBuf::from("D:/other/loader.DLL")]);
     }
 }

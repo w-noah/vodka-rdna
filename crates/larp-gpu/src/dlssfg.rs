@@ -997,13 +997,19 @@ struct OwnList {
     sent: u64,
 }
 
+/// Number of rotating HUD-less color copies handed to AMD's FSR FG proxy swap
+/// chain so frame N+1 never overwrites frame N's `hudless` texture while the
+/// proxy's async present thread is still diffing/interpolating frame N.
+const PROXY_HUDLESS_RING: usize = 4;
+
 /// The pictures of ours a frame goes through: the title's own, kept until
 /// it is shown, and the generated ones; and our copies of the planes the
 /// title lays over its picture, each with the format it is read in.
 struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
-    proxy_hudless: Option<ID3D12Resource>,
+    proxy_hudless: Option<[ID3D12Resource; PROXY_HUDLESS_RING]>,
+    proxy_hudless_next: std::sync::atomic::AtomicUsize,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
@@ -1423,7 +1429,11 @@ impl Presenting {
         let proxy_hudless = if let Some(source) = proxy_hudless {
             // SAFETY: a live copy of the title's picture before the UI composite.
             let desc = unsafe { source.GetDesc() };
-            Some(texture(&desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)?)
+            let mut ring = Vec::with_capacity(PROXY_HUDLESS_RING);
+            for _ in 0..PROXY_HUDLESS_RING {
+                ring.push(texture(&desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)?);
+            }
+            ring.try_into().ok()
         } else {
             None
         };
@@ -1438,7 +1448,15 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, proxy_hudless, over, made_for: key, over_for });
+        let made = Arc::new(Pictures {
+            kept,
+            generated,
+            proxy_hudless,
+            proxy_hudless_next: std::sync::atomic::AtomicUsize::new(0),
+            over,
+            made_for: key,
+            over_for,
+        });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -1846,8 +1864,13 @@ pub(crate) fn present(
                     list.ResourceBarrier(&to_write);
                 }
                 // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
-                if let (Some(source), Some(copy)) = (&hudless, &pictures.proxy_hudless) {
+                // (ours, a copy's destination at rest). Under AMD's swap chain
+                // proxy, rotate across `PROXY_HUDLESS_RING` textures so the
+                // next frame cannot overwrite a texture the proxy's background
+                // present thread is still diffing/interpolating.
+                let proxy_hudless_copy = if let (Some(source), Some(ring)) = (&hudless, &pictures.proxy_hudless) {
+                    let slot = pictures.proxy_hudless_next.fetch_add(1, Relaxed) % PROXY_HUDLESS_RING;
+                    let copy = &ring[slot];
                     list.ResourceBarrier(&[
                         transition(source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
                         transition(copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -1857,13 +1880,17 @@ pub(crate) fn present(
                         transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
                         transition(copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                     ]);
-                } else if !amd_path && let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
-                }
+                    Some(copy)
+                } else {
+                    if !amd_path && let Some(hudless) = &hudless {
+                        list.ResourceBarrier(&[transition(
+                            hudless,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                    }
+                    None
+                };
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
@@ -1885,7 +1912,7 @@ pub(crate) fn present(
                     right,
                     forward,
                     hudless: if amd_path {
-                        hudless.as_ref().and(pictures.proxy_hudless.as_ref())
+                        proxy_hudless_copy
                     } else {
                         hudless.as_ref()
                     },

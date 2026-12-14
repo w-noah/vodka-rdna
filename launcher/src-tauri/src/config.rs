@@ -54,6 +54,7 @@ pub struct LaunchOptions {
     pub rt: String,
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
+    pub pipeline_workers: Option<u8>,
     pub lazy_pipelines: bool,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
@@ -72,6 +73,11 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    pub diagnostic_mode: bool,
+    #[serde(default)]
+    pub graphics_preset: String,
+    #[serde(default)]
+    pub graphics_override: bool,
     #[serde(default)]
     pub custom_env: BTreeMap<String, String>,
 }
@@ -92,7 +98,8 @@ impl Default for LaunchOptions {
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 8,
-            lazy_pipelines: false,
+            pipeline_workers: None,
+            lazy_pipelines: true,
             perf_overlay: false,
             hide_pipeline_banner: false,
             auto_minimize: true,
@@ -110,6 +117,9 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
+            diagnostic_mode: false,
+            graphics_preset: String::new(),
+            graphics_override: false,
             custom_env: BTreeMap::new(),
         }
     }
@@ -147,11 +157,45 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
 pub const SUPPORTED_OVERLAY_LANGUAGES: &[&str] = &["auto", "en", "zh-CN"];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScriptHook {
+    pub path: PathBuf,
+    pub enabled: bool,
+}
+
+impl Default for ScriptHook {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModsConfig {
+    pub enabled: bool,
+    pub script_hooks: Vec<ScriptHook>,
+}
+
+impl Default for ModsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            script_hooks: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub paths: Paths,
     pub launch: LaunchOptions,
     pub theme: Theme,
+    #[serde(default)]
+    pub mods: ModsConfig,
     #[serde(default = "default_language")]
     pub language: String,
 }
@@ -162,6 +206,7 @@ impl Default for Config {
             paths: Paths::default(),
             launch: LaunchOptions::default(),
             theme: Theme::default(),
+            mods: ModsConfig::default(),
             language: default_language(),
         }
     }
@@ -244,6 +289,13 @@ impl Config {
                     config.launch.subrender_workers = clamped;
                     dirty = true;
                 }
+                if let Some(workers) = config.launch.pipeline_workers {
+                    let clamped_pw = workers.clamp(1, 32);
+                    if clamped_pw != workers {
+                        config.launch.pipeline_workers = Some(clamped_pw);
+                        dirty = true;
+                    }
+                }
                 if config.launch.rt != "hardware" {
                     config.launch.rt = "hardware".into();
                     dirty = true;
@@ -266,13 +318,12 @@ impl Config {
                 Ok(config)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // A first start: the console profile the card's memory suits
-                // (Series X from 11 GB, `pcsetup::recommended_preset`).
+                // A first start: apply the highest graphics preset unlocked by the PC's VRAM and RAM.
                 let mut config = Self::initial(base);
-                let gb = crate::hardware::detect().vram_bytes.unwrap_or(0) as f64 / (1u64 << 30) as f64;
-                if let Some((console, _)) = crate::pcsetup::recommended_preset(gb) {
-                    config.launch.console = console.into();
-                }
+                let hw = crate::hardware::detect();
+                let tier = crate::presets::Tier::from_id(hw.max_preset)
+                    .unwrap_or(crate::presets::Tier::Low);
+                crate::presets::apply_to_launch(tier, &mut config.launch);
                 Ok(config)
             }
             Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
@@ -288,6 +339,14 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         let options = &self.launch;
+        ensure!(
+            options.graphics_preset.is_empty()
+                || matches!(
+                    options.graphics_preset.as_str(),
+                    "low" | "medium" | "high" | "ultra"
+                ),
+            "Choose a supported graphics preset"
+        );
         ensure!(
             matches!(options.console.as_str(), "series-x" | "series-s"),
             "Choose a console"
@@ -346,6 +405,12 @@ impl Config {
         ensure!(
             (5..=8).contains(&options.subrender_workers),
             "Subrender workers must be between 5 and 8"
+        );
+        ensure!(
+            options
+                .pipeline_workers
+                .is_none_or(|n| (1..=32).contains(&n)),
+            "Shader compilation threads must be between 1 and 32"
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
@@ -675,6 +740,23 @@ mod tests {
             .launch
             .custom_env
             .insert("LARP_TEST_CTRL".into(), "a\nb".into());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn pipeline_workers_validates_and_lazy_pipelines_defaults_on() {
+        let mut config = Config::default();
+        assert!(config.launch.lazy_pipelines);
+        assert_eq!(config.launch.pipeline_workers, None);
+        config.validate().unwrap();
+
+        config.launch.pipeline_workers = Some(12);
+        config.validate().unwrap();
+
+        config.launch.pipeline_workers = Some(0);
+        assert!(config.validate().is_err());
+
+        config.launch.pipeline_workers = Some(33);
         assert!(config.validate().is_err());
     }
 }

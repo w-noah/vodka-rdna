@@ -3,7 +3,9 @@
 mod bindings;
 mod config;
 mod hardware;
+mod mods;
 mod pcsetup;
+mod presets;
 mod process;
 mod report;
 mod runtimes;
@@ -44,23 +46,82 @@ struct Bootstrap {
     config_path: PathBuf,
     default_launch: LaunchOptions,
     definitions: Vec<settings::Definition>,
+    hardware: hardware::Hardware,
+    presets: Vec<presets::TierSpec>,
     notice: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PresetApplyReply {
+    config: Config,
+    settings: Values,
 }
 
 #[tauri::command]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
-    let (config, notice) = match Config::load(&state.base) {
+    let hw = hardware::detect();
+    let (mut config, notice) = match Config::load(&state.base) {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
+    if !config.launch.graphics_override {
+        let max_tier = presets::Tier::from_id(hw.max_preset).unwrap_or(presets::Tier::Low);
+        let tier = presets::resolve_tier(&config.launch.graphics_preset, max_tier, false);
+        let before = config.clone();
+        presets::apply_to_launch(tier, &mut config.launch);
+        if config != before {
+            let _ = config.save(&state.base);
+        }
+        if let Ok(dir) = config::data_dir(&config.paths.data_dir) {
+            let _ = settings::save(&dir, &presets::enforced_settings(tier));
+        }
+    }
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         config,
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
+        hardware: hw,
+        presets: presets::tier_specs(),
         notice,
     }
+}
+
+#[tauri::command]
+fn apply_graphics_preset(
+    state: State<'_, Launcher>,
+    mut config: Config,
+    preset: String,
+    override_enabled: bool,
+    apply_preset_values: bool,
+) -> Reply<PresetApplyReply> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply((|| {
+        let hw = hardware::detect();
+        let max_tier = presets::Tier::from_id(hw.max_preset).unwrap_or(presets::Tier::Low);
+        let tier = presets::resolve_tier(&preset, max_tier, override_enabled);
+        config.launch.graphics_override = override_enabled;
+        config.launch.graphics_preset = tier.id().to_owned();
+        if !override_enabled || apply_preset_values {
+            presets::apply_to_launch(tier, &mut config.launch);
+        }
+        config.save(&state.base)?;
+        let settings_values = if let Ok(dir) = config::data_dir(&config.paths.data_dir) {
+            if !override_enabled || apply_preset_values {
+                settings::save(&dir, &presets::enforced_settings(tier))?
+            } else {
+                settings::load(&dir)?
+            }
+        } else {
+            presets::enforced_settings(tier)
+        };
+        Ok(PresetApplyReply {
+            config,
+            settings: settings_values,
+        })
+    })())
 }
 
 #[tauri::command]
@@ -96,9 +157,11 @@ fn load_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
     game_dir: PathBuf,
+    data_dir: Option<PathBuf>,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = state.settings_io.lock().unwrap();
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
+    let data = data_dir.unwrap_or_default();
+    let target = bindings::resolve_path(&bindings_path, &game_dir, &data, &state.base);
     reply(bindings::load(&target))
 }
 
@@ -107,11 +170,18 @@ fn save_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
     game_dir: PathBuf,
+    data_dir: Option<PathBuf>,
     bindings: bindings::Bindings,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = state.settings_io.lock().unwrap();
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::save(&target, bindings))
+    let data = data_dir.unwrap_or_default();
+    reply(bindings::save_with_fallback(
+        &bindings_path,
+        &game_dir,
+        &data,
+        &state.base,
+        bindings,
+    ))
 }
 
 #[tauri::command]
@@ -119,10 +189,17 @@ fn reset_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
     game_dir: PathBuf,
+    data_dir: Option<PathBuf>,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = state.settings_io.lock().unwrap();
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::save(&target, bindings::Bindings::default()))
+    let data = data_dir.unwrap_or_default();
+    reply(bindings::save_with_fallback(
+        &bindings_path,
+        &game_dir,
+        &data,
+        &state.base,
+        bindings::Bindings::default(),
+    ))
 }
 
 #[tauri::command]
@@ -244,6 +321,7 @@ async fn install_update(
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    ("amd-driver", "https://www.amd.com/en/support/download/drivers.html"),
 ];
 
 /// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the
@@ -255,7 +333,8 @@ fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
 #[tauri::command]
 async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, texture: String) -> Reply<Vec<pcsetup::Check>> {
     let root = runtime_root(&state, &config);
-    async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &console, &texture))
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &base, &console, &texture))
         .await
         .map_err(|error| error.to_string())
 }
@@ -263,7 +342,8 @@ async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, 
 #[tauri::command]
 async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
     let root = runtime_root(&state, &config);
-    let result = async_runtime::spawn_blocking(move || pcsetup::apply(&id, &config, &root))
+    let base = state.base.clone();
+    let result = async_runtime::spawn_blocking(move || pcsetup::apply(&id, &config, &root, &base))
         .await
         .map_err(|error| error.to_string())?;
     reply(result)
@@ -305,15 +385,91 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     reply((|| {
         let logs = state.base.join("logs");
         fs::create_dir_all(&logs).context("Creating the logs folder")?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(logs)
-            .spawn()
-            .context("Opening the logs folder")?;
-        Ok(())
+        open_in_explorer(&logs)
+    })())
+}
+
+fn open_in_explorer(dir: &Path) -> Result<()> {
+    let explorer = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .context("The Windows folder could not be located")?
+        .join("explorer.exe");
+    process::command(explorer)
+        .arg(dir)
+        .spawn()
+        .with_context(|| format!("Opening {}", dir.display()))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn list_mods(state: State<'_, Launcher>, config: Config) -> Reply<mods::ModsPayload> {
+    let root = runtime_root(&state, &config);
+    Ok(mods::list(&root, &config.mods))
+}
+
+#[tauri::command]
+fn add_mods(
+    state: State<'_, Launcher>,
+    config: Config,
+    files: Vec<PathBuf>,
+) -> Reply<mods::ModsPayload> {
+    let _lock = state.settings_io.lock().unwrap();
+    let root = runtime_root(&state, &config);
+    reply((|| {
+        mods::add_mods(&root, &files)?;
+        Ok(mods::list(&root, &config.mods))
+    })())
+}
+
+#[tauri::command]
+fn toggle_mod(
+    state: State<'_, Launcher>,
+    config: Config,
+    file_name: String,
+    enabled: bool,
+) -> Reply<mods::ModsPayload> {
+    let _lock = state.settings_io.lock().unwrap();
+    let root = runtime_root(&state, &config);
+    reply((|| {
+        mods::toggle_mod(&root, &file_name, enabled)?;
+        Ok(mods::list(&root, &config.mods))
+    })())
+}
+
+#[tauri::command]
+fn remove_mod(
+    state: State<'_, Launcher>,
+    config: Config,
+    file_name: String,
+) -> Reply<mods::ModsPayload> {
+    let _lock = state.settings_io.lock().unwrap();
+    let root = runtime_root(&state, &config);
+    reply((|| {
+        mods::remove_mod(&root, &file_name)?;
+        Ok(mods::list(&root, &config.mods))
+    })())
+}
+
+#[tauri::command]
+fn validate_script_hook(path: PathBuf) -> Reply<PathBuf> {
+    reply(mods::validate_script_hook(&path))
+}
+
+#[tauri::command]
+fn open_mods_folder(state: State<'_, Launcher>, config: Config) -> Reply<()> {
+    reply((|| {
+        let root = runtime_root(&state, &config);
+        let dir = mods::mods_dir(&root);
+        fs::create_dir_all(&dir).context("Creating the mods folder")?;
+        open_in_explorer(&dir)
+    })())
+}
+
+#[tauri::command]
+fn open_folder(path: PathBuf) -> Reply<()> {
+    reply((|| {
+        ensure!(path.is_dir(), "Folder does not exist: {}", path.display());
+        open_in_explorer(&path)
     })())
 }
 
@@ -377,6 +533,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            apply_graphics_preset,
             hardware_info,
             check_path,
             save_config,
@@ -399,6 +556,13 @@ fn main() {
             pc_fix,
             find_saves,
             import_saves,
+            list_mods,
+            add_mods,
+            toggle_mod,
+            remove_mod,
+            validate_script_hook,
+            open_mods_folder,
+            open_folder,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");

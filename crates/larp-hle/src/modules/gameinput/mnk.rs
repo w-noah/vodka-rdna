@@ -327,16 +327,16 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "MoveDown", aliases: &[], label: "Back / Brake (LS Down)", about: "Move backward on foot, brake/reverse in vehicles when KeyboardDriving=1.", default_text: "S" },
     ControlMeta { key: "MoveLeft", aliases: &[], label: "Strafe / Steer Left", about: "Left stick left.", default_text: "A" },
     ControlMeta { key: "MoveRight", aliases: &[], label: "Strafe / Steer Right", about: "Left stick right.", default_text: "D" },
-    ControlMeta { key: "Sprint", aliases: &[], label: "Auto-Sprint (Optional)", about: "Optional dedicated sprint key while moving (uses SprintMode: hold/click/tap/holda). Default none since LS = Shift sprints on GTA VI Default.", default_text: "none" },
+    ControlMeta { key: "Sprint", aliases: &[], label: "Auto-Sprint (Optional)", about: "Optional dedicated sprint key while moving (uses SprintMode: tap/holda/click/hold). Default none since A = Shift sprints on GTA V (Classic).", default_text: "none" },
     ControlMeta { key: "RT", aliases: &[], label: "Shoot / Right Trigger", about: "Right trigger (shoot on foot, throttle up in aircraft).", default_text: "Mouse1" },
     ControlMeta { key: "LT", aliases: &[], label: "Aim / Left Trigger", about: "Left trigger (aim on foot, throttle down in aircraft).", default_text: "Mouse2" },
-    ControlMeta { key: "A", aliases: &[], label: "Jump / Confirm (A)", about: "Xbox A button: jump/climb on GTA VI Default, confirm in menus (Space + Enter by default).", default_text: "Space, Enter" },
-    ControlMeta { key: "B", aliases: &[], label: "Crouch / Cancel (B)", about: "Xbox B button: crouch on GTA VI Default, cancel/back in menus (Ctrl + Backspace by default).", default_text: "Ctrl, Backspace" },
-    ControlMeta { key: "X", aliases: &[], label: "Reload / Melee (X)", about: "Xbox X button: reload/melee on GTA VI Default, Auto Drive, drive-by weapon switch (R + X by default).", default_text: "R, X" },
+    ControlMeta { key: "A", aliases: &[], label: "Sprint / Confirm (A)", about: "Xbox A button: sprint/run on GTA V (Classic), confirm in menus (Shift + Enter by default).", default_text: "Shift, Enter" },
+    ControlMeta { key: "B", aliases: &[], label: "Reload / Cancel (B)", about: "Xbox B button: reload on GTA V (Classic), cancel/back in menus (R + Backspace by default).", default_text: "R, Backspace" },
+    ControlMeta { key: "X", aliases: &[], label: "Jump / Melee (X)", about: "Xbox X button: jump/climb on GTA V (Classic), boat jump, Auto Drive, drive-by weapon switch (Space + X by default).", default_text: "Space, X" },
     ControlMeta { key: "Y", aliases: &[], label: "Enter / Exit Vehicle (Y)", about: "Xbox Y button.", default_text: "F" },
     ControlMeta { key: "LB", aliases: &[], label: "Weapon Wheel / Loadout (LB)", about: "Xbox Left Bumper.", default_text: "Tab" },
     ControlMeta { key: "RB", aliases: &[], label: "Cover / Car Fire (RB)", about: "Xbox Right Bumper.", default_text: "Q, Mouse5" },
-    ControlMeta { key: "LS", aliases: &[], label: "Sprint / Horn (LS)", about: "Xbox Left Stick click (sprint on GTA VI Default, horn in vehicles, gear in aircraft).", default_text: "Shift" },
+    ControlMeta { key: "LS", aliases: &[], label: "Crouch / Horn (LS)", about: "Xbox Left Stick click (crouch on foot on GTA V / Classic, horn in vehicles, gear in aircraft; default Ctrl).", default_text: "Ctrl" },
     ControlMeta { key: "RS", aliases: &[], label: "Look Behind (RS)", about: "Xbox Right Stick click.", default_text: "C, Mouse3" },
     ControlMeta { key: "Focus", aliases: &[], label: "Focus / Special (LS+RS)", about: "1-button LS + RS press simultaneously.", default_text: "CapsLock, Mouse4" },
     ControlMeta { key: "Menu", aliases: &[], label: "Pause / Menu (Start)", about: "Open pause menu.", default_text: "Esc" },
@@ -362,62 +362,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
 
 const DEFAULT_BINDINGS_INI: &str = "\
 # Edit while the game is closed, or live via F10 -> Controls.
-# Matches GTA VI's Default (Standard) in-game controller scheme out of the box.
-# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
-Sensitivity = 0.135
-NativeAim = 1
-AimSensitivity = 0.0015
-InvertY = 0
-MenuMouse = 1
-Prompts = auto
-KeyboardDriving = 1
-VehicleAutoCenter = auto
-NativeActions = 1
-WheelWeaponSwitch = 1
-Headlights = H
-QuickThrow = G
-SwitchShoulder = X
-Dive = Ctrl
-VehicleAim = Mouse2
-Handbrake = Space
-AircraftYawLeft = Q
-AircraftYawRight = E
-Focus = CapsLock, Mouse4
-RightStickMouse = Alt
-MoveUp = W
-MoveDown = S
-MoveLeft = A
-MoveRight = D
-Sprint = none
-SprintMode = hold
-RT = Mouse1
-LT = Mouse2
-A = Space, Enter
-B = Ctrl, Backspace
-X = R, X
-Y = F
-LB = Tab
-RB = Q, Mouse5
-LS = Shift
-RS = C, Mouse3
-Menu = Esc
-View = V, M
-DpadUp = Up
-DpadDown = Down
-DpadLeft = Left
-DpadRight = E, Right
-LookUp = I
-LookDown = K
-LookLeft = J
-LookRight = L
-";
-
-/// Classic preset matching GTA VI's in-game Classic controller scheme
-/// (A = Sprint, X = Jump, LS = Crouch, B = Reload).
-#[cfg(test)]
-const CLASSIC_BINDINGS_INI: &str = "\
-# Edit while the game is closed, or live via F10 -> Controls.
-# Matches GTA VI's in-game Classic controller scheme (Pause -> Settings -> Controls -> Classic).
+# Default: GTA V style (Classic controller scheme: A = Sprint, X = Jump, LS = Crouch, B = Reload).
 # Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
 Sensitivity = 0.135
 NativeAim = 1
@@ -454,6 +399,61 @@ Y = F
 LB = Tab
 RB = Q, Mouse5
 LS = Ctrl
+RS = C, Mouse3
+Menu = Esc
+View = V, M
+DpadUp = Up
+DpadDown = Down
+DpadLeft = Left
+DpadRight = E, Right
+LookUp = I
+LookDown = K
+LookLeft = J
+LookRight = L
+";
+
+/// GTA VI Standard preset matching GTA VI's in-game Default controller scheme
+/// (LS = Sprint, A = Jump, B = Crouch, X = Reload).
+#[cfg(test)]
+const STANDARD_BINDINGS_INI: &str = "\
+# Edit while the game is closed, or live via F10 -> Controls.
+# Matches GTA VI's Default (Standard) in-game controller scheme.
+# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
+Sensitivity = 0.135
+NativeAim = 1
+AimSensitivity = 0.0015
+InvertY = 0
+MenuMouse = 1
+Prompts = auto
+KeyboardDriving = 1
+VehicleAutoCenter = auto
+NativeActions = 1
+WheelWeaponSwitch = 1
+Headlights = H
+QuickThrow = G
+SwitchShoulder = X
+Dive = Ctrl
+VehicleAim = Mouse2
+Handbrake = Space
+AircraftYawLeft = Q
+AircraftYawRight = E
+Focus = CapsLock, Mouse4
+RightStickMouse = Alt
+MoveUp = W
+MoveDown = S
+MoveLeft = A
+MoveRight = D
+Sprint = none
+SprintMode = hold
+RT = Mouse1
+LT = Mouse2
+A = Space, Enter
+B = Ctrl, Backspace
+X = R, X
+Y = F
+LB = Tab
+RB = Q, Mouse5
+LS = Shift
 RS = C, Mouse3
 Menu = Esc
 View = V, M
@@ -769,24 +769,36 @@ fn parse(file: &str) -> Result<Bindings, String> {
             b.native_actions.wheel_weapon_switch = flag(input).ok_or_else(err)?;
             continue;
         }
+        let parse_single_key = |input: &str| -> Result<u8, String> {
+            if is_unbound(input) {
+                return Ok(0);
+            }
+            for part in input.split(',') {
+                if is_unbound(part) {
+                    continue;
+                }
+                return key(part).ok_or_else(err);
+            }
+            Ok(0)
+        };
         if out.eq_ignore_ascii_case("Headlights") || out.eq_ignore_ascii_case("headlights") {
-            b.native_actions.headlights = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.headlights = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("QuickThrow") || out.eq_ignore_ascii_case("quick_throw") {
-            b.native_actions.quick_throw = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.quick_throw = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("SwitchShoulder") || out.eq_ignore_ascii_case("switch_shoulder") {
-            b.native_actions.switch_shoulder = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.switch_shoulder = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("Dive") || out.eq_ignore_ascii_case("dive") {
-            b.native_actions.dive = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.dive = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("VehicleAim") || out.eq_ignore_ascii_case("vehicle_aim") {
-            b.native_actions.vehicle_aim = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.vehicle_aim = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("Focus") {
@@ -801,25 +813,25 @@ fn parse(file: &str) -> Result<Bindings, String> {
             continue;
         }
         if out.eq_ignore_ascii_case("Handbrake") {
-            b.handbrake = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.handbrake = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("AircraftYawLeft")
             || out.eq_ignore_ascii_case("aircraft_yaw_left")
             || out.eq_ignore_ascii_case("YawLeft")
         {
-            b.aircraft_yaw_left = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.aircraft_yaw_left = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("AircraftYawRight")
             || out.eq_ignore_ascii_case("aircraft_yaw_right")
             || out.eq_ignore_ascii_case("YawRight")
         {
-            b.aircraft_yaw_right = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.aircraft_yaw_right = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("RightStickMouse") || out.eq_ignore_ascii_case("right_stick_mouse") {
-            b.right_stick_mouse = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.right_stick_mouse = parse_single_key(input)?;
             continue;
         }
         let target_is_sprint = out.eq_ignore_ascii_case("Sprint");
@@ -2149,7 +2161,7 @@ mod tests {
         let parsed = parse(DEFAULT_BINDINGS_INI).expect("DEFAULT_BINDINGS_INI must parse");
         assert!(parsed.vehicle.keyboard_driving);
         assert_eq!(parsed.vehicle.auto_center, AutoCenterMode::Auto);
-        assert_eq!(parsed.sprint_mode, SprintMode::HoldLs);
+        assert_eq!(parsed.sprint_mode, SprintMode::TapA);
         assert!(parsed.sprint.is_empty());
         assert_eq!(parsed.focus, vec![0x14, 5]);
         assert_eq!(parsed.aircraft_yaw_left, b'Q');
@@ -2166,11 +2178,11 @@ mod tests {
         use larp_core::pad::PadControl as C;
         let bound = bound_keys_of(&parsed);
         let keys_of = |c: C| bound.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).unwrap_or_default();
-        assert_eq!(keys_of(C::A), vec![32, 13], "A prompts show Space first, then Enter");
-        assert_eq!(keys_of(C::B), vec![17, 8], "B prompts show Ctrl first, then Backspace");
-        assert_eq!(keys_of(C::X), vec![b'R', b'X']);
+        assert_eq!(keys_of(C::A), vec![16, 13], "A prompts show Shift first, then Enter");
+        assert_eq!(keys_of(C::B), vec![b'R', 8], "B prompts show R first, then Backspace");
+        assert_eq!(keys_of(C::X), vec![32, b'X']);
         assert_eq!(keys_of(C::Y), vec![b'F']);
-        assert_eq!(keys_of(C::LeftStick), vec![16], "LS prompts show Shift for GTA VI Default sprint");
+        assert_eq!(keys_of(C::LeftStick), vec![17], "LS prompts show Ctrl for GTA V crouch");
         assert_eq!(keys_of(C::View), vec![b'V', b'M'], "View prompts include both V and M");
         assert_eq!(keys_of(C::RightTrigger), vec![1]);
         assert_eq!(keys_of(C::LeftTrigger), vec![2]);
@@ -2178,14 +2190,14 @@ mod tests {
         assert_eq!(keys_of(C::Right), vec![b'E', 39]);
         assert!(keys_of(C::RightStickUp).is_empty());
 
-        // Classic preset also parses cleanly with Classic GTA V mappings + View = V, M.
-        let classic = parse(CLASSIC_BINDINGS_INI).expect("classic preset parses");
-        let classic_bound = bound_keys_of(&classic);
-        let classic_of = |c: C| classic_bound.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).unwrap_or_default();
-        assert_eq!(classic_of(C::A), vec![16, 13]);
-        assert_eq!(classic_of(C::X), vec![32, b'X']);
-        assert_eq!(classic_of(C::LeftStick), vec![17]);
-        assert_eq!(classic_of(C::View), vec![b'V', b'M']);
+        // GTA VI Standard preset also parses cleanly with Standard mappings + View = V, M.
+        let standard = parse(STANDARD_BINDINGS_INI).expect("standard preset parses");
+        let standard_bound = bound_keys_of(&standard);
+        let standard_of = |c: C| standard_bound.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).unwrap_or_default();
+        assert_eq!(standard_of(C::A), vec![32, 13]);
+        assert_eq!(standard_of(C::X), vec![b'R', b'X']);
+        assert_eq!(standard_of(C::LeftStick), vec![16]);
+        assert_eq!(standard_of(C::View), vec![b'V', b'M']);
 
         // Dedicated Sprint key in tap/holda mode also surfaces Shift on A prompts; click/hold (LS) does not.
         let tap_sprint = parse("Sprint = Shift\nSprintMode = tap\nA = Enter\n").expect("tap sprint parses");
@@ -2326,7 +2338,7 @@ mod tests {
         assert_eq!(aim_x.left_trigger, 1.0);
         assert_eq!(aim_x.buttons & X, 0, "X must not send Xbox X while aiming on foot");
 
-        // Aiming on foot (Mouse2 + Space): Space still sends Xbox A (combat roll / jump on Default).
+        // Aiming on foot (Mouse2 + Space): Space still sends Xbox X (combat roll / jump on GTA V default).
         let aim_space = eval_pad(
             &b,
             |vk| vk == 2 || vk == 0x20,
@@ -2339,7 +2351,7 @@ mod tests {
             0,
             [0.0; 2],
         );
-        assert_eq!(aim_space.buttons & A, A);
+        assert_eq!(aim_space.buttons & X, X);
 
         // Walking without aiming (X alone): X still sends Xbox X normally.
         let walk_x = eval_pad(
@@ -2424,7 +2436,7 @@ mod tests {
         );
         assert_eq!(car_hb.buttons & A, A);
 
-        // Boat driver: Space sends A (jump on GTA VI Default scheme).
+        // Boat driver: Space sends X (jump on GTA V / Classic scheme).
         let boat_jump = eval_pad(
             &b,
             |vk| vk == 0x20,
@@ -2437,7 +2449,7 @@ mod tests {
             0,
             [0.0; 2],
         );
-        assert_eq!(boat_jump.buttons & A, A);
+        assert_eq!(boat_jump.buttons & X, X);
 
         // Aircraft pilot: Q steals RB for yaw, so Space falls back to RB even though Space is on A.
         let air_shoot = eval_pad(

@@ -2,9 +2,9 @@
 .SYNOPSIS
 Starts the game with vodka-rdna on an AMD Radeon card.
 .DESCRIPTION
-Run it from the folder vodka.exe is in (the extracted release). On the first start it
-downloads VODKA's replacement shaders (from VODKA's own v0.6.1 release), Microsoft's Direct3D 12
-runtime and AMD FidelityFX with get-runtimes.ps1, which checks each file against a pinned SHA-256.
+Run it from the folder vodka.exe is in (the extracted release). On every start it checks for
+the latest replacement shaders from OG VODKA's latest release (skuza-oss/vodka), and on first
+start it downloads Microsoft's Direct3D 12 runtime and AMD FidelityFX with get-runtimes.ps1.
 Then it starts the game.
 .PARAMETER Game
 Your copy of the game: its folder, or game_scarlett_master.exe in it. Asked for once and
@@ -40,14 +40,20 @@ if (Test-Path -LiteralPath $Game -PathType Container) { $Game = Join-Path $Game 
 if (-not (Test-Path -LiteralPath $Game -PathType Leaf)) { throw "No game at '$Game'. Give the folder that holds game_scarlett_master.exe." }
 Set-Content -LiteralPath $note -Value $Game -Encoding utf8
 
-$need = @()
-$pack = Join-Path $here 'scripts\shader-pack.sha256'
-if (Test-Path -LiteralPath $pack) {
-    foreach ($line in Get-Content -LiteralPath $pack) {
-        $name = ($line.Trim() -split '\s+', 2)[1]
-        if ($name -and -not (Test-Path -LiteralPath (Join-Path $here "shader-replace\$name"))) { $need += 'Shaders'; break }
+# Always pull the latest replacement shaders from OG VODKA (skuza-oss/vodka), falling back
+# to existing local shaders if offline.
+try {
+    & (Join-Path $here 'scripts\get-runtimes.ps1') -Destination $here -Components Shaders
+} catch {
+    $shaderDir = Join-Path $here 'shader-replace'
+    if (Test-Path -LiteralPath $shaderDir -PathType Container -and (Get-ChildItem -LiteralPath $shaderDir -Filter '*.dxil' -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        Write-Warning "Could not check latest OG VODKA shaders ($($_.Exception.Message)); continuing with local shader-replace/."
+    } else {
+        throw
     }
 }
+
+$need = @()
 if (-not (Test-Path -LiteralPath (Join-Path $here 'D3D12\D3D12Core.dll'))) { $need += 'D3D12' }
 if (-not (Test-Path -LiteralPath (Join-Path $here 'fsr\amd_fidelityfx_loader_dx12.dll'))) { $need += 'FSR' }
 if ($need) {

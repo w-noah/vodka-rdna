@@ -928,23 +928,23 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             (label, mnk::format_binding(m.key), when_rebind, about)
         }
         ControlRow::ApplyStandardPreset => (
-            if is_zh { "键位预设: 默认 (GTA VI 默认方案)" } else { "Preset: Default (GTA VI Standard)" },
+            if is_zh { "键位预设: GTA VI 标准方案 (Standard)" } else { "Preset: GTA VI Standard" },
             fmt_val("press Enter"),
             when_now,
             if is_zh {
-                "仅更新 A/B/X/LS/View/Sprint 匹配游戏默认方案 (保留灵敏度与其他设置)。"
+                "仅更新 A/B/X/LS/View/Sprint 匹配游戏内默认方案 (保留灵敏度与其他设置)。"
             } else {
-                "Updates A/B/X/LS/View/Sprint for GTA VI Default (preserves sensitivity & other settings)."
+                "Updates A/B/X/LS/View/Sprint for GTA VI Standard (preserves sensitivity & other settings)."
             },
         ),
         ControlRow::ApplyClassicPreset => (
-            if is_zh { "键位预设: 经典 (Classic 方案)" } else { "Preset: Classic (GTA V Style)" },
+            if is_zh { "键位预设: GTA V 默认 (经典/Classic)" } else { "Preset: GTA V Default (Classic)" },
             fmt_val("press Enter"),
             when_now,
             if is_zh {
-                "仅更新 A/B/X/LS/View/Sprint 匹配游戏内 Classic 方案 (保留灵敏度与其他设置)。"
+                "仅更新 A/B/X/LS/View/Sprint 匹配 GTA V 默认键位与游戏内 Classic 方案 (保留灵敏度与其他设置)。"
             } else {
-                "Updates A/B/X/LS/View/Sprint for GTA VI Classic (preserves sensitivity & other settings)."
+                "Updates A/B/X/LS/View/Sprint for GTA V Default / Classic (preserves sensitivity & other settings)."
             },
         ),
         ControlRow::ResetDefaults => (
@@ -973,9 +973,9 @@ fn show_controls(s: &State) {
             span(
                 1,
                 if is_zh {
-                    "实时键鼠设置 (默认匹配游戏默认方案；底部可一键切换经典/Classic 预设)。"
+                    "实时键鼠设置 (默认 GTA V 键位 / Classic 方案；底部可切换 GTA VI 标准预设)。"
                 } else {
-                    "Live Mouse & Keyboard (matches GTA VI Default; Classic preset below)."
+                    "Live Mouse & Keyboard (GTA V / Classic default; GTA VI Standard preset below)."
                 },
                 Tone::Dim,
             ),

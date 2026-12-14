@@ -211,6 +211,30 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// Optional provider override (`LARP_FSR_VERSION`, e.g. `3.1` or `4.0`).
+fn pinned_version() -> Option<(u64, String)> {
+    static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
+    PINNED
+        .get_or_init(|| {
+            let asked = std::env::var("LARP_FSR_VERSION").ok().map(|v| v.trim().to_owned()).unwrap_or_default();
+            if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
+                return None;
+            }
+            let offered = ffx::versions(ffx::CREATE_UPSCALE);
+            let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
+            match &found {
+                Some((_, name)) => tracing::info!(asked, version = %name, "FSR: version pinned by LARP_FSR_VERSION"),
+                None => tracing::warn!(
+                    asked,
+                    offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+                    "FSR: LARP_FSR_VERSION names no version the card offers; the newest is taken"
+                ),
+            }
+            found
+        })
+        .clone()
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -232,8 +256,16 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
+    let pinned = pinned_version();
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    if version.is_some() {
+    let mut override_desc = ffx::OverrideVersion {
+        header: Header::new(ffx::OVERRIDE_VERSION),
+        version_id: pinned.as_ref().map_or(0, |(id, _)| *id),
+    };
+    if pinned.is_some() {
+        override_desc.header.next = if version.is_some() { &mut version_desc.header } else { std::ptr::null_mut() };
+        backend.header.next = &mut override_desc.header;
+    } else if version.is_some() {
         backend.header.next = &mut version_desc.header;
     }
     let mut create = CreateUpscale {
@@ -346,23 +378,26 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let named = title.resources.map(|r| r.resource as This);
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
+        // Resolve host resources (including any aliased-texture copies) BEFORE
+        // recording resource state transitions so aliased inputs (such as motion
+        // vectors or reactive masks) are synchronized before entering COMPUTE_READ.
         let host: Vec<_> = (0..7)
             .map(|i| match i {
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
                 _ => crate::dlss::input_resource(list, named[i]),
             })
             .collect();
+        // Each resource stated as the title states it, where that holds
+        // the runtime's use; else moved for the dispatch (module comment).
+        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+        let moved: Vec<(usize, u32, u32)> = (0..7)
+            .filter(|&i| !named[i].is_null() && host[i].is_some() && crate::resource::host_side(named[i]).is_some())
+            .filter(|&i| title.resources[i].state & needs(i) == 0)
+            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+            .collect();
+        for &(i, from, to) in &moved {
+            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        }
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {

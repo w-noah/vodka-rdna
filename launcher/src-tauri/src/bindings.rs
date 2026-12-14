@@ -62,6 +62,20 @@ const BACKFILL_ACTIONS: &[&str] = &[
     "RightStickMouse",
 ];
 
+/// Actions backed by a single virtual key in `mnk.rs` (must be written as a
+/// single key token or `none`).
+const SINGLE_KEY_ACTIONS: &[&str] = &[
+    "Headlights",
+    "QuickThrow",
+    "SwitchShoulder",
+    "Dive",
+    "VehicleAim",
+    "Handbrake",
+    "AircraftYawLeft",
+    "AircraftYawRight",
+    "RightStickMouse",
+];
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BindingsPayload {
@@ -95,18 +109,18 @@ impl Default for Bindings {
             ("MoveDown", &["S"][..]),
             ("MoveLeft", &["A"][..]),
             ("MoveRight", &["D"][..]),
-            // Default is empty because LS = Shift maps Shift directly to
-            // Sprint on GTA VI's Default (Standard) controller scheme.
+            // Default is empty because A = Shift, Enter maps Shift directly to
+            // Sprint on the GTA V (Classic) scheme without crouching.
             ("Sprint", &[][..]),
             ("RT", &["Mouse1"][..]),
             ("LT", &["Mouse2"][..]),
-            ("A", &["Space", "Enter"][..]),
-            ("B", &["Ctrl", "Backspace"][..]),
-            ("X", &["R", "X"][..]),
+            ("A", &["Shift", "Enter"][..]),
+            ("B", &["R", "Backspace"][..]),
+            ("X", &["Space", "X"][..]),
             ("Y", &["F"][..]),
             ("LB", &["Tab"][..]),
             ("RB", &["Q", "Mouse5"][..]),
-            ("LS", &["Shift"][..]),
+            ("LS", &["Ctrl"][..]),
             ("RS", &["C", "Mouse3"][..]),
             ("Menu", &["Esc"][..]),
             ("View", &["V", "M"][..]),
@@ -145,20 +159,57 @@ impl Default for Bindings {
             vehicle_auto_center: "auto".to_owned(),
             native_actions: true,
             wheel_weapon_switch: true,
-            sprint_mode: "hold".to_owned(),
+            sprint_mode: "tap".to_owned(),
             keys,
         }
     }
 }
 
-pub fn resolve_path(bindings: &Path, game_dir: &Path, base: &Path) -> PathBuf {
+pub fn resolve_path(bindings: &Path, game_dir: &Path, data_dir: &Path, base: &Path) -> PathBuf {
     if !bindings.as_os_str().is_empty() {
         return bindings.to_owned();
     }
     if !game_dir.as_os_str().is_empty() {
-        return game_dir.join("bindings.ini");
+        let in_game = game_dir.join("bindings.ini");
+        if in_game.is_file() {
+            return in_game;
+        }
+        if !data_dir.as_os_str().is_empty() {
+            let in_data = data_dir.join("bindings.ini");
+            if in_data.is_file() {
+                return in_data;
+            }
+        }
+        let in_base = base.join("bindings.ini");
+        if in_base.is_file() {
+            return in_base;
+        }
+        if game_dir.is_dir() {
+            return in_game;
+        }
+    }
+    if !data_dir.as_os_str().is_empty() {
+        return data_dir.join("bindings.ini");
     }
     base.join("bindings.ini")
+}
+
+fn fallback_paths(primary: &Path, bindings: &Path, data_dir: &Path, base: &Path) -> Vec<PathBuf> {
+    if !bindings.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if !data_dir.as_os_str().is_empty() {
+        let p = data_dir.join("bindings.ini");
+        if p != primary {
+            out.push(p);
+        }
+    }
+    let in_base = base.join("bindings.ini");
+    if in_base != primary && !out.contains(&in_base) {
+        out.push(in_base);
+    }
+    out
 }
 
 fn parse_flag(input: &str) -> Option<bool> {
@@ -234,48 +285,71 @@ pub fn normalize_key(token: &str) -> Result<String> {
         return Ok(format!("Num{rest}"));
     }
     let named = match upper.as_str() {
-        "MOUSE1" | "LMB" => "Mouse1",
-        "MOUSE2" | "RMB" => "Mouse2",
+        "MOUSE1" | "LMB" | "LEFTMOUSE" => "Mouse1",
+        "MOUSE2" | "RMB" | "RIGHTMOUSE" => "Mouse2",
         "MOUSE3" | "MMB" => "Mouse3",
         "MOUSE4" | "MB4" | "XBUTTON1" => "Mouse4",
         "MOUSE5" | "MB5" | "XBUTTON2" => "Mouse5",
         "WHEELUP" => "WheelUp",
         "WHEELDOWN" => "WheelDown",
-        "BACKSPACE" | "BKSP" => "Backspace",
+        "BACKSPACE" | "BKSP" | "BACK" => "Backspace",
         "TAB" => "Tab",
         "ENTER" | "RETURN" => "Enter",
         "SHIFT" => "Shift",
-        "LSHIFT" => "LShift",
-        "RSHIFT" => "RShift",
+        "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => "LShift",
+        "RSHIFT" | "RIGHT_SHIFT" | "RIGHTSHIFT" => "RShift",
         "CTRL" | "CONTROL" => "Ctrl",
-        "LCTRL" => "LCtrl",
-        "RCTRL" => "RCtrl",
-        "ALT" => "Alt",
-        "LALT" => "LAlt",
-        "RALT" => "RAlt",
+        "LCTRL" | "LCONTROL" | "LEFT_CTRL" | "LEFTCTRL" => "LCtrl",
+        "RCTRL" | "RCONTROL" | "RIGHT_CTRL" | "RIGHTCTRL" => "RCtrl",
+        "ALT" | "MENU" => "Alt",
+        "LALT" | "LMENU" | "LEFT_ALT" | "LEFTALT" => "LAlt",
+        "RALT" | "RMENU" | "RIGHT_ALT" | "RIGHTALT" => "RAlt",
         "CAPSLOCK" | "CAPS" => "CapsLock",
         "ESC" | "ESCAPE" => "Esc",
-        "SPACE" => "Space",
+        "SPACE" | "SPACEBAR" => "Space",
         "PAGEUP" | "PGUP" => "PageUp",
         "PAGEDOWN" | "PGDN" => "PageDown",
         "END" => "End",
         "HOME" => "Home",
         "INSERT" | "INS" => "Insert",
         "DELETE" | "DEL" => "Delete",
-        "LEFT" => "Left",
-        "UP" => "Up",
-        "RIGHT" => "Right",
-        "DOWN" => "Down",
+        "LEFT" | "ARROW_LEFT" => "Left",
+        "UP" | "ARROW_UP" => "Up",
+        "RIGHT" | "ARROW_RIGHT" => "Right",
+        "DOWN" | "ARROW_DOWN" => "Down",
+        "SEMICOLON" => "Semicolon",
+        "EQUALS" | "PLUS" => "Equals",
+        "COMMA" => "Comma",
+        "MINUS" => "Minus",
+        "PERIOD" | "DOT" => "Period",
+        "SLASH" => "Slash",
+        "GRAVE" | "TILDE" => "Grave",
+        "LBRACKET" => "LBracket",
+        "BACKSLASH" => "Backslash",
+        "RBRACKET" => "RBracket",
+        "QUOTE" | "APOSTROPHE" => "Quote",
         _ => bail!("Unsupported key binding: {trimmed}"),
     };
     Ok(named.to_owned())
 }
 
 fn canonical_action(name: &str) -> Option<&'static str> {
-    ACTION_KEYS
+    if let Some(exact) = ACTION_KEYS
         .iter()
         .copied()
         .find(|candidate| candidate.eq_ignore_ascii_case(name))
+    {
+        return Some(exact);
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "quick_throw" => Some("QuickThrow"),
+        "switch_shoulder" => Some("SwitchShoulder"),
+        "vehicle_aim" => Some("VehicleAim"),
+        "aircraft_yaw_left" | "yawleft" => Some("AircraftYawLeft"),
+        "aircraft_yaw_right" | "yawright" => Some("AircraftYawRight"),
+        "right_stick_mouse" => Some("RightStickMouse"),
+        _ => None,
+    }
 }
 
 pub fn parse(text: &str) -> Result<Bindings> {
@@ -291,16 +365,16 @@ pub fn parse(text: &str) -> Result<Bindings> {
         vehicle_auto_center: defaults.vehicle_auto_center.clone(),
         native_actions: defaults.native_actions,
         wheel_weapon_switch: defaults.wheel_weapon_switch,
-        sprint_mode: "click".to_owned(),
+        sprint_mode: defaults.sprint_mode.clone(),
         keys: ACTION_KEYS
             .iter()
             .map(|&k| (k.to_owned(), Vec::new()))
             .collect(),
     };
     let mut seen_actions = std::collections::HashSet::<&'static str>::new();
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+    for (idx, raw_line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
             continue;
         }
         let line_no = idx + 1;
@@ -319,16 +393,16 @@ pub fn parse(text: &str) -> Result<Bindings> {
                 .ok()
                 .filter(|v: &f32| v.is_finite() && *v > 0.0)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid Sensitivity"))?;
-            b.sensitivity = parsed;
+            b.sensitivity = parsed.clamp(0.005, 5.0);
             continue;
         }
-        if key.eq_ignore_ascii_case("AimSensitivity") {
+        if key.eq_ignore_ascii_case("AimSensitivity") || key.eq_ignore_ascii_case("MouseSensitivity") {
             let parsed: f32 = val
                 .parse()
                 .ok()
                 .filter(|v: &f32| v.is_finite() && *v > 0.0)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid AimSensitivity"))?;
-            b.aim_sensitivity = parsed;
+            b.aim_sensitivity = parsed.clamp(0.00005, 0.05);
             continue;
         }
         if key.eq_ignore_ascii_case("NativeAim") {
@@ -352,23 +426,23 @@ pub fn parse(text: &str) -> Result<Bindings> {
                 .to_owned();
             continue;
         }
-        if key.eq_ignore_ascii_case("KeyboardDriving") {
+        if key.eq_ignore_ascii_case("KeyboardDriving") || key.eq_ignore_ascii_case("keyboard_driving") {
             b.keyboard_driving = parse_flag(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid KeyboardDriving"))?;
             continue;
         }
-        if key.eq_ignore_ascii_case("VehicleAutoCenter") {
+        if key.eq_ignore_ascii_case("VehicleAutoCenter") || key.eq_ignore_ascii_case("vehicle_auto_center") {
             b.vehicle_auto_center = normalize_auto_center(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid VehicleAutoCenter"))?
                 .to_owned();
             continue;
         }
-        if key.eq_ignore_ascii_case("NativeActions") {
+        if key.eq_ignore_ascii_case("NativeActions") || key.eq_ignore_ascii_case("native_actions") {
             b.native_actions = parse_flag(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid NativeActions"))?;
             continue;
         }
-        if key.eq_ignore_ascii_case("WheelWeaponSwitch") {
+        if key.eq_ignore_ascii_case("WheelWeaponSwitch") || key.eq_ignore_ascii_case("wheel_weapon_switch") {
             b.wheel_weapon_switch = parse_flag(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid WheelWeaponSwitch"))?;
             continue;
@@ -380,7 +454,8 @@ pub fn parse(text: &str) -> Result<Bindings> {
             continue;
         }
         let Some(action) = canonical_action(key) else {
-            bail!("bindings.ini line {line_no}: unknown binding '{key}'");
+            // Ignore unknown/legacy keys just like `mnk::parse` so editing stays unlocked.
+            continue;
         };
         seen_actions.insert(action);
         let entry = b.keys.entry(action.to_owned()).or_default();
@@ -397,6 +472,9 @@ pub fn parse(text: &str) -> Result<Bindings> {
             if !entry.iter().any(|k| k.eq_ignore_ascii_case(&norm)) {
                 entry.push(norm);
             }
+        }
+        if SINGLE_KEY_ACTIONS.contains(&action) && entry.len() > 1 {
+            entry.truncate(1);
         }
     }
     // Backfill newly added native/vehicle/minigame action defaults when reading
@@ -450,6 +528,9 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
             {
                 out.push(norm);
             }
+        }
+        if SINGLE_KEY_ACTIONS.contains(&canon) && out.len() > 1 {
+            out.truncate(1);
         }
         normalized_keys.insert(canon.to_owned(), out);
     }
@@ -559,6 +640,37 @@ pub fn save(path: &Path, bindings: Bindings) -> Result<BindingsPayload> {
     })
 }
 
+pub fn save_with_fallback(
+    bindings_path: &Path,
+    game_dir: &Path,
+    data_dir: &Path,
+    base: &Path,
+    bindings: Bindings,
+) -> Result<BindingsPayload> {
+    let clean = validate_and_normalize(bindings)?;
+    let ini = format_ini(&clean);
+    let primary = resolve_path(bindings_path, game_dir, data_dir, base);
+    match settings::atomic_write(&primary, ini.as_bytes()) {
+        Ok(()) => Ok(BindingsPayload {
+            path: primary,
+            exists: true,
+            bindings: clean,
+        }),
+        Err(primary_err) => {
+            for fallback in fallback_paths(&primary, bindings_path, data_dir, base) {
+                if settings::atomic_write(&fallback, ini.as_bytes()).is_ok() {
+                    return Ok(BindingsPayload {
+                        path: fallback,
+                        exists: true,
+                        bindings: clean,
+                    });
+                }
+            }
+            Err(primary_err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,11 +685,11 @@ mod tests {
         assert!(text.contains("NativeActions = 1"));
         assert!(text.contains("WheelWeaponSwitch = 1"));
         assert!(text.contains("Sprint = none"));
-        assert!(text.contains("SprintMode = hold"));
-        assert!(text.contains("A = Space, Enter"));
-        assert!(text.contains("B = Ctrl, Backspace"));
-        assert!(text.contains("X = R, X"));
-        assert!(text.contains("LS = Shift"));
+        assert!(text.contains("SprintMode = tap"));
+        assert!(text.contains("A = Shift, Enter"));
+        assert!(text.contains("B = R, Backspace"));
+        assert!(text.contains("X = Space, X"));
+        assert!(text.contains("LS = Ctrl"));
         assert!(text.contains("View = V, M"));
         let parsed = parse(&text).expect("default ini should parse cleanly");
         assert_eq!(parsed, def);
@@ -597,6 +709,28 @@ mod tests {
     }
 
     #[test]
+    fn parses_bom_sections_comments_aliases_unknown_keys_and_punctuation() {
+        let ini = "\u{feff}[Controls]\n\
+            ; inline comment\n\
+            MouseSensitivity = 0.002\n\
+            keyboard_driving = 1 ; enabled\n\
+            YawLeft = LBracket\n\
+            aircraft_yaw_right = RBracket\n\
+            Headlights = Semicolon, J\n\
+            A = Spacebar, Minus\n\
+            B = Back, Quote\n\
+            FutureUnknownKey = 123\n";
+        let parsed = parse(ini).expect("compatible mnk.rs ini should parse");
+        assert!((parsed.aim_sensitivity - 0.002).abs() < 1e-6);
+        assert!(parsed.keyboard_driving);
+        assert_eq!(parsed.keys["AircraftYawLeft"], vec!["LBracket"]);
+        assert_eq!(parsed.keys["AircraftYawRight"], vec!["RBracket"]);
+        assert_eq!(parsed.keys["Headlights"], vec!["Semicolon"]);
+        assert_eq!(parsed.keys["A"], vec!["Space", "Minus"]);
+        assert_eq!(parsed.keys["B"], vec!["Backspace", "Quote"]);
+    }
+
+    #[test]
     fn normalizes_named_alpha_and_hex_keys() {
         assert_eq!(normalize_key("w").unwrap(), "W");
         assert_eq!(normalize_key("mouse1").unwrap(), "Mouse1");
@@ -604,6 +738,9 @@ mod tests {
         assert_eq!(normalize_key("capslock").unwrap(), "CapsLock");
         assert_eq!(normalize_key("f8").unwrap(), "F8");
         assert_eq!(normalize_key("numpad4").unwrap(), "Num4");
+        assert_eq!(normalize_key("semicolon").unwrap(), "Semicolon");
+        assert_eq!(normalize_key("tilde").unwrap(), "Grave");
+        assert_eq!(normalize_key("leftshift").unwrap(), "LShift");
         assert_eq!(normalize_key("0xa2").unwrap(), "0xA2");
         assert!(normalize_key("0x00").is_err());
         assert!(normalize_key("0xFF").is_err());

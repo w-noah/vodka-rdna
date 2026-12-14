@@ -12,7 +12,7 @@ export type Language =
   | 'pl'
   | 'tr'
   | 'ko'
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -45,6 +45,7 @@ export interface LaunchOptions {
   rt: string
   mipBias: number | null
   subrenderWorkers: number
+  pipelineWorkers: number | null
   lazyPipelines: boolean
   perfOverlay: boolean
   hidePipelineBanner: boolean
@@ -63,6 +64,9 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  diagnosticMode: boolean
+  graphicsPreset: string
+  graphicsOverride: boolean
   customEnv: Values
 }
 
@@ -71,10 +75,47 @@ export interface Theme {
   colors: Values
 }
 
+export interface ScriptHookConfig {
+  path: string
+  enabled: boolean
+}
+
+export interface ModsConfig {
+  enabled: boolean
+  scriptHooks: ScriptHookConfig[]
+}
+
+export interface ModEntry {
+  fileName: string
+  name: string
+  ext: string
+  enabled: boolean
+  size: number
+  path: string
+  hostedByVicehook: boolean
+}
+
+export interface ScriptHookEntry {
+  name: string
+  path: string
+  folder: string
+  enabled: boolean
+  exists: boolean
+  size: number
+}
+
+export interface ModsPayload {
+  modsDir: string
+  modsEnabled: boolean
+  mods: ModEntry[]
+  scriptHooks: ScriptHookEntry[]
+}
+
 export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
+  mods: ModsConfig
   language: Language
 }
 
@@ -88,12 +129,32 @@ export interface Definition {
   launchOnly: boolean
 }
 
+export interface TierSpec {
+  id: string
+  label: string
+  rank: number
+  minVramGb: number
+  minRamGb: number
+  console: string
+  resolution: string
+  upscalerMode: string
+  frameGeneration: string
+  textureDetail: string
+}
+
+export interface PresetApplyReply {
+  config: Config
+  settings: Values
+}
+
 export interface Bootstrap {
   appVersion: string
   config: Config
   configPath: string
   defaultLaunch: LaunchOptions
   definitions: Definition[]
+  hardware: Hardware
+  presets: TierSpec[]
   notice: string | null
 }
 
@@ -119,7 +180,13 @@ export interface UpdateProgress {
 
 export interface Hardware {
   gpu: string | null
+  vendorId: number | null
   vramBytes: number | null
+  ramBytes: number | null
+  amdDriver: string | null
+  amdDriverOk: boolean
+  minAmdDriver: string
+  maxPreset: string
   logicalCores: number
   os: string
 }

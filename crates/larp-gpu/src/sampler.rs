@@ -7,37 +7,21 @@ use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-enum MipBias {
-    Auto,
-    AutoSoft,
-    Offset(f32),
-    Off,
-}
-
 fn mip_bias_offset() -> f32 {
-    static MODE: OnceLock<MipBias> = OnceLock::new();
-    let mode = MODE.get_or_init(|| {
-        let value = std::env::var("LARP_MIP_BIAS").unwrap_or_default();
-        match value.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => MipBias::Auto,
-            "auto-soft" => MipBias::AutoSoft,
-            "off" => MipBias::Off,
-            value => match value.parse::<f32>() {
-                Ok(offset) if offset.is_finite() => MipBias::Offset(offset),
-                _ => {
-                    tracing::warn!(value, "sampler: invalid LARP_MIP_BIAS, using auto");
-                    MipBias::Auto
-                }
-            },
-        }
+    static AUTO: OnceLock<bool> = OnceLock::new();
+    // When `LARP_MIP_BIAS` is explicitly set, `crate::mip_bias::adjust` applies
+    // it to all samplers (DLSS/FSR/XeSS); return 0.0 here so DLSS never gets
+    // double-biased. When unset, keep DLSS's automatic `log2(ratio) - 1.0`.
+    let auto = *AUTO.get_or_init(|| {
+        std::env::var("LARP_MIP_BIAS")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
     });
-    let Some(ratio) = crate::dlss::render_ratio() else { return 0.0 };
-    match mode {
-        MipBias::Auto => ratio.log2() - 1.0,
-        MipBias::AutoSoft => ratio.log2(),
-        MipBias::Offset(offset) => *offset,
-        MipBias::Off => 0.0,
+    if !auto {
+        return 0.0;
     }
+    let Some(ratio) = crate::dlss::render_ratio() else { return 0.0 };
+    ratio.log2() - 1.0
 }
 
 /// The fields both forms share.
