@@ -1,5 +1,7 @@
 # Changelog
 
+## 1.4.1-pre.4-ds.1 — DualSense Parity 保持 parity 1.3（上游 v1.4.1-pre.3 / pre.4 全量并入）
+
 > 本 fork 版 **1.4.1-pre.4-ds.1**：上游 v1.4.1-pre.3 / pre.4 全量并入，DualSense Parity 保持 parity 1.3（SDL 独占手柄、扳机/灯条/扬声器/PadHaptics、R2 notch、自适应限速、PS5 震动曲线、引擎触觉、触摸板地图手势）不变。
 
 ## 1.4.1-pre.4 — Weapon-draw stutter fix in gunfights and an indirect mesh guard
