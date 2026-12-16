@@ -1,0 +1,40 @@
+name: archive-private
+
+# 公开发版后，把整个仓库（全部分支 + 标签）镜像到私有存档仓。
+# 私有仓只用来留档：不构建、不发版，Actions 保持关闭。
+# 存档不是 fork，跟版靠这一步同步，不会反向影响公开仓。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-private
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 镜像到私有存档仓
+        env:
+          SRC_TOKEN: ${{ github.token }}
+          DST_TOKEN: ${{ secrets.SYNC_PAT }}
+          SRC_REPO: ${{ github.repository }}
+          DST_REPO: w-noah/vodka-rdna-ds
+        run: |
+          set -euo pipefail
+          if [ -z "${DST_TOKEN:-}" ]; then
+            echo "::error::缺少 SYNC_PAT secret，无法推送到私有存档仓"
+            exit 1
+          fi
+          rm -rf /tmp/src.git
+          git clone --bare --quiet "https://x-access-token:${SRC_TOKEN}@github.com/${SRC_REPO}.git" /tmp/src.git
+          echo "源仓 refs：$(git -C /tmp/src.git for-each-ref | wc -l)"
+          git -C /tmp/src.git push --mirror --quiet "https://x-access-token:${DST_TOKEN}@github.com/${DST_REPO}.git"
+          echo "已同步到 ${DST_REPO}"
