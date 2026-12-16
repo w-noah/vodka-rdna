@@ -50,10 +50,29 @@ jobs:
             exit 0
           fi
           if ! git merge --no-edit upstream/main; then
-            git merge --abort || true
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "::error::上游 $sha 和我们的补丁冲突了：钩子的代码位置大概变了，得手工对"
-            exit 1
+            # 已知会冲突的几类文件先自动对掉，剩下的照旧红停等人看：
+            #   版本号四处 + CHANGELOG 取上游（版本号下一步按 tag 统一改写）；
+            #   updater.rs 取上游后把更新源改回本 fork（我们不发在上游仓）。
+            conflicts=" $(git diff --name-only --diff-filter=U | tr '\n' ' ') "
+            for f in launcher/package.json launcher/src-tauri/Cargo.toml launcher/src-tauri/Cargo.lock launcher/src-tauri/tauri.conf.json CHANGELOG.md; do
+              case "$conflicts" in *" $f "*) git checkout --theirs -- "$f"; git add -- "$f"; echo "自动取上游：$f";; esac
+            done
+            case "$conflicts" in
+              *" launcher/src-tauri/src/updater.rs "*)
+                git checkout --theirs -- launcher/src-tauri/src/updater.rs
+                sed -i 's#VGLALALA/vodka-rdna#w-noah/vodka-rdna#g' launcher/src-tauri/src/updater.rs
+                git add -- launcher/src-tauri/src/updater.rs
+                echo "自动取上游并改回更新源：launcher/src-tauri/src/updater.rs";;
+            esac
+            left=$(git diff --name-only --diff-filter=U)
+            if [ -n "$left" ]; then
+              git merge --abort || true
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+              echo "::error::这些文件合不上，得手工对：$(echo $left | tr '\n' ' ')"
+              exit 1
+            fi
+            git commit --no-edit
+            echo "冲突已自动对掉"
           fi
           git push origin HEAD:dualsense-parity
           echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -77,10 +96,36 @@ jobs:
           echo "tag=v${base}-ds.${n}" >> "$GITHUB_OUTPUT"
           echo "上游基版本 $base，本次发布 v${base}-ds.${n}"
 
+      - name: 版本号对齐 tag
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          set -e
+          ver="${{ steps.tag.outputs.tag }}"; ver="${ver#v}"
+          python3 - "$ver" <<'PYEOF'
+          import re, sys
+          v = sys.argv[1]
+          for f in ("launcher/package.json", "launcher/src-tauri/tauri.conf.json"):
+              s = open(f, encoding="utf-8").read()
+              s = re.sub(r'("version":\s*")[^"]*(")', lambda m: m.group(1) + v + m.group(2), s, count=1)
+              open(f, "w", encoding="utf-8").write(s)
+          s = open("launcher/src-tauri/Cargo.toml", encoding="utf-8").read()
+          s = re.sub(r'(?m)^version = "[^"]*"', 'version = "%s"' % v, s, count=1)
+          open("launcher/src-tauri/Cargo.toml", "w", encoding="utf-8").write(s)
+          s = open("launcher/src-tauri/Cargo.lock", encoding="utf-8").read()
+          s = re.sub(r'(?m)(name = "larp-launcher"\nversion = )"[^"]*"', lambda m: m.group(1) + '"%s"' % v, s, count=1)
+          open("launcher/src-tauri/Cargo.lock", "w", encoding="utf-8").write(s)
+          # CHANGELOG 首标题要和版本号一致（build-release.ps1 拿它做一致性检查）
+          s = open("CHANGELOG.md", encoding="utf-8").read()
+          s = re.sub(r'(?m)^## [0-9][^\n]*', '## %s' % v, s, count=1)
+          open("CHANGELOG.md", "w", encoding="utf-8").write(s)
+          PYEOF
+          git -c user.email=w-noah@users.noreply.github.com -c user.name=w-noah commit -am "版本号 ${ver}"
+          git push origin HEAD:dualsense-parity
+
       - name: 打 tag
         if: steps.merge.outputs.changed == 'true'
         run: |
-          git tag "${{ steps.tag.outputs.tag }}"
+          git -c user.email=w-noah@users.noreply.github.com -c user.name=w-noah tag -a "${{ steps.tag.outputs.tag }}" -m "${{ steps.tag.outputs.tag }}"
           git push origin "refs/tags/${{ steps.tag.outputs.tag }}"
 
   build:
