@@ -29,6 +29,7 @@ extern "system" fn Sleep(_ms: u32) {
 
 /// `Sleep(ms)` called from `caller`.
 extern "system" fn sleep_from(ms: u32, caller: usize) {
+    let _zone = larp_tracy::zone!("title: Sleep", "{ms} ms");
     // An offset past the image's end is a caller above the title, and
     // reads as one.
     let place = runtime::main_image()
@@ -126,12 +127,14 @@ fn wait_ex_with_spin(
 }
 
 extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
+    let _zone = larp_tracy::zone!("title: WaitForSingleObject");
     wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
         host_wait_for_single_object(handle, timeout)
     })
 }
 
 extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
+    let _zone = larp_tracy::zone!("title: WaitForSingleObjectEx");
     wait_ex_with_spin(
         timeout_ms,
         wait_spin_us(),

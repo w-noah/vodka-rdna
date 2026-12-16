@@ -28,7 +28,7 @@ mod zh;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
@@ -131,6 +131,73 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Motion blur under frame generation: the title's blur is as long as one of
+/// its frames, and frame generation shows each of them as `n + 1` pictures,
+/// the generated ones interpolated from the blurred colour with the
+/// unblurred motion vectors. The blur's smear crosses the edges the vectors
+/// keep sharp, which the generation draws out into double and triple
+/// copies behind whatever the camera follows at speed (a driven vehicle).
+/// So while `n` frames are generated to each, the blur's scale (the file's
+/// or the title's) is divided by `n + 1`: the blur of one shown picture.
+/// `LARP_FG_MOTION_BLUR=0` leaves it as it is.
+const BLUR_SCALE_KEY: &str = "motion_blur_scale";
+/// The divisor the title's current block was given (1: none).
+static BLUR_DIVISOR_PUT: AtomicU32 = AtomicU32::new(1);
+/// The bits of the scaled value last written, so an apply does not take
+/// it for the title's own (0: none written).
+static BLUR_PUT_BITS: AtomicU32 = AtomicU32::new(0);
+
+fn blur_scaling_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = std::env::var("LARP_FG_MOTION_BLUR")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if off {
+            tracing::info!("settings: LARP_FG_MOTION_BLUR=0, motion blur kept as it is under frame generation");
+        }
+        off
+    })
+}
+
+/// What the blur's scale is divided by now: from the frame generation
+/// asked for, not the one running. The running count is 0 in the menus and
+/// turns on with the first gameplay frame; following it re-applied the
+/// title's whole settings block at that frame, which rebuilt its post
+/// effects and showed one green (zeroed YCoCg) frame on entering the game.
+/// The asked count is set before the title's first apply and changes only
+/// when the player changes frame generation.
+fn blur_divisor() -> u32 {
+    if blur_scaling_off() { 1 } else { larp_gpu::dlssfg::asked_each() + 1 }
+}
+
+/// The blur's scale for a divisor: the file's value, else the title's own.
+fn scaled_blur(base: f64, divisor: u32) -> f64 {
+    base / f64::from(divisor.max(1))
+}
+
+/// Puts the blur's scale for the current divisor into `block`, if there is
+/// one to put (a divisor other than 1, or one put before to take back);
+/// the divisor it put, if it did.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn put_blur(block: *mut u8, opts: &[Opt]) -> Option<u32> {
+    let divisor = blur_divisor();
+    // Settled for this divisor even when nothing can be put, so the
+    // manager's condition does not try again every frame.
+    BLUR_DIVISOR_PUT.store(divisor, Ordering::Relaxed);
+    if divisor == 1 && BLUR_PUT_BITS.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let o = opts.iter().find(|o| o.def.key == BLUR_SCALE_KEY)?;
+    let base = o.written().or(o.title)?;
+    let v = scaled_blur(base, divisor);
+    // SAFETY: the caller's block; the option is a field inside it.
+    unsafe { put(block, o.def.target, v) };
+    BLUR_PUT_BITS.store(if divisor == 1 { 0 } else { (v as f32).to_bits() }, Ordering::Relaxed);
+    Some(divisor)
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -833,11 +900,17 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        // Our scaled blur in the block is not the title's own value.
+        let ours_scaled = o.def.key == BLUR_SCALE_KEY
+            && o.title.is_some()
+            && BLUR_PUT_BITS.load(Ordering::Relaxed) != 0
+            && (was as f32).to_bits() == BLUR_PUT_BITS.load(Ordering::Relaxed);
         match o.written() {
             None => {
-                if first
-                    || o.title.is_none()
-                    || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
+                if !ours_scaled
+                    && (first
+                        || o.title.is_none()
+                        || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)))
                 {
                     o.title = Some(was);
                 }
@@ -870,6 +943,13 @@ pub unsafe fn applying(block: *mut u8) {
         if first {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
+    }
+    // SAFETY: the caller's block, writable.
+    if let Some(divisor) = unsafe { put_blur(block, &s.opts) }
+        && divisor != 1
+        && first
+    {
+        ours.push(format!("motion_blur_scale / {divisor} (frame generation)"));
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
@@ -1069,7 +1149,9 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
+    // Frame generation turned on, off or to another count: the blur follows.
+    let blur_due = blur_divisor() != BLUR_DIVISOR_PUT.load(Ordering::Relaxed);
+    if !QUEUED.load(Ordering::Acquire) && !blur_due {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1130,6 +1212,16 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
+    // A queued blur scale is the unscaled one: scaled again. Not before the
+    // title's first apply, which reads its own value.
+    if s.applied {
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        if let Some(divisor) = unsafe { put_blur(block, &s.opts) }
+            && blur_due
+        {
+            given.push(format!("motion_blur_scale / {divisor} (frame generation)"));
+        }
+    }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -1184,6 +1276,17 @@ fn upscaler_when(live: bool, defer: bool) -> When {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_blur_is_one_shown_picture_long_under_frame_generation() {
+        assert_eq!(scaled_blur(1.0, 1), 1.0);
+        assert_eq!(scaled_blur(1.0, 2), 0.5);
+        assert_eq!(scaled_blur(1.5, 4), 0.375);
+        assert_eq!(scaled_blur(1.0, 0), 1.0);
+        let def = SETTINGS.iter().find(|s| s.key == BLUR_SCALE_KEY).unwrap();
+        assert!(matches!(def.target, Target::Field { kind: Kind::F32, .. }));
+        assert_eq!(def.when, When::Now);
+    }
 
     #[test]
     fn upscaler_reset_can_be_deferred_without_disabling_live_frame_generation() {

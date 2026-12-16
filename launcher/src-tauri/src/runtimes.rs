@@ -17,7 +17,6 @@ use zip::ZipArchive;
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 const MAX_MEMBER: u64 = 192 * 1024 * 1024;
 const OG_VODKA_GITHUB_API: &str = "https://api.github.com/repos/skuza-oss/vodka/releases/latest";
-const OG_VODKA_MIRROR_API: &str = "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest";
 const OG_VODKA_ZIP_ASSET: &str = "vodka-win64.zip";
 const OG_VODKA_SUMS_ASSET: &str = "SHA256SUMS.txt";
 pub const SHADER_MANIFEST_NAME: &str = "shader-pack-manifest.json";
@@ -455,7 +454,6 @@ fn allowed_shader_url(url: &str) -> bool {
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
             | "codeload.github.com"
-            | "git.gtahub.st"
     )
 }
 
@@ -512,7 +510,7 @@ fn manifest_files_verified(dir: &Path, manifest: &ShaderManifest) -> bool {
 
 fn fetch_og_release(client: &Client) -> Result<(OgRelease, &'static str)> {
     let mut errors = Vec::new();
-    for (source, url) in [("GitHub", OG_VODKA_GITHUB_API), ("git.gtahub.st", OG_VODKA_MIRROR_API)] {
+    for (source, url) in [("GitHub", OG_VODKA_GITHUB_API)] {
         let mut request = client
             .get(url)
             .header("Accept", "application/vnd.github+json");
@@ -675,7 +673,7 @@ fn download_stream(
     Ok(file)
 }
 
-/// Checks the latest release on OG VODKA (`skuza-oss/vodka`, with mirror fallback)
+/// Checks the latest release on OG VODKA (`skuza-oss/vodka` on GitHub)
 /// and updates `root/shader-replace/` if a newer release is published or any
 /// local shader file is missing or modified.
 pub fn sync_latest_shaders(
@@ -1148,7 +1146,7 @@ mod tests {
     fn allowed_shader_url_accepts_only_trusted_https_hosts() {
         assert!(allowed_shader_url("https://github.com/skuza-oss/vodka/releases/download/v0.7.1/vodka-win64.zip"));
         assert!(allowed_shader_url("https://release-assets.githubusercontent.com/abc/vodka-win64.zip"));
-        assert!(allowed_shader_url("https://git.gtahub.st/skuza/vodka/releases/download/v0.7.1/vodka-win64.zip"));
+        assert!(!allowed_shader_url("https://mirror.example/skuza/vodka/releases/download/v0.7.1/vodka-win64.zip"));
         assert!(!allowed_shader_url("http://github.com/skuza-oss/vodka/releases/download/v0.7.1/vodka-win64.zip"));
         assert!(!allowed_shader_url("https://github.com@evil.example/vodka-win64.zip"));
         assert!(!allowed_shader_url("https://evil.example/vodka-win64.zip"));

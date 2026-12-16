@@ -2843,6 +2843,20 @@ pub fn host_is_rdna4() -> bool {
     HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HOST_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the layer runs under Wine (vkd3d-proton on Mesa's RADV for an
+/// AMD card) rather than on AMD's Windows driver: the programs listed for that driver's device
+/// removals are not left out of `LARP_KILLS_GO_ON` there ([`super::kills_go_on`]).
+pub fn set_host_wine(on: bool) {
+    HOST_WINE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_wine`] said the layer runs under Wine.
+pub fn host_is_wine() -> bool {
+    HOST_WINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A switch that is on for AMD hosts and off for others unless `name` says `0` or `1`.
 fn amd_switch(name: &str) -> bool {
     match std::env::var(name).ok().as_deref().map(str::trim) {
@@ -13357,13 +13371,17 @@ impl<'a> Lower<'a> {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
+                let mut every_lane = false;
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
                     let host = match v.src.first() {
-                        Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Const(193)) => {
+                            every_lane = true;
+                            true
+                        }
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -13378,7 +13396,19 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if every_lane && !self.x.native.wave64 {
+                    // Ported from larpcity/larp#2257 (popgirl993): the lane's own number in a
+                    // wave32 program is 0 to 31, and a host wave of 64 is two of its waves: lanes
+                    // 32 to 63 are 0 to 31 of the second. Left as the host's lane, the count below
+                    // stopped at 32 in the whole upper half of a host wave. The glass program
+                    // `b37565055f2f7d3b` adds a frame counter to it and takes the sum's low bits
+                    // as the corner of the light grid's cell it reads: on a host whose pixel
+                    // waves are 64 lanes (RADV; AMD on Windows), the upper half of each wave, 4
+                    // rows of every 8, read one corner in every pixel, and windows showed bands.
+                    // Nothing changes in a host wave of 32.
+                    lane = m31(self, lane);
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -16888,9 +16918,10 @@ pub(super) mod int_image_load_tests {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
     }
 
-    /// Extract symbol and named-struct strings from a DXIL bitcode stream
-    /// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
-    pub(in crate::emit) fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    /// Calls `record` with the enclosing block's id, the code and the operands of
+    /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
+    /// (unabbreviated LLVM 3.7 records).
+    fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
@@ -16934,7 +16965,6 @@ pub(super) mod int_image_load_tests {
         }
         let mut b = Bits { data: bc, pos: 0 };
         let mut stack: Vec<(u64, usize)> = Vec::new();
-        let mut names = Vec::new();
         while b.pos + 2 <= bc.len() * 8 {
             let width = stack.last().map_or(2, |s| s.1);
             let abbrev = b.read(width);
@@ -16959,21 +16989,133 @@ pub(super) mod int_image_load_tests {
                     for _ in 0..n {
                         ops.push(b.vbr(6));
                     }
-                    let blk = stack.last().map(|s| s.0);
-                    if blk == Some(14) && code == 1 && ops.len() > 1 {
-                        // VALUE_SYMTAB_BLOCK: [val_id, chars...]
-                        let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
-                        names.push(s);
-                    } else if blk == Some(17) && code == 19 && !ops.is_empty() {
-                        // TYPE_BLOCK STRUCT_NAME: [chars...]
-                        let s: String = ops.iter().map(|&c| c as u8 as char).collect();
-                        names.push(s);
-                    }
+                    record(stack.last().map(|s| s.0), code, &ops);
                 }
                 _ => break,
             }
         }
+    }
+
+    /// Extract symbol and named-struct strings from a DXIL bitcode stream
+    /// ([`dxil_records`]).
+    pub(in crate::emit) fn dxil_names(dxil: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(14) && code == 1 && ops.len() > 1 {
+                // VALUE_SYMTAB_BLOCK: [val_id, chars...]
+                let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                names.push(s);
+            } else if blk == Some(17) && code == 19 && !ops.is_empty() {
+                // TYPE_BLOCK STRUCT_NAME: [chars...]
+                let s: String = ops.iter().map(|&c| c as u8 as char).collect();
+                names.push(s);
+            }
+        });
         names
+    }
+
+    /// The `and` instructions of the emitted function.
+    fn dxil_ands(dxil: &[u8]) -> usize {
+        let mut ands = 0;
+        dxil_records(dxil, |blk, code, ops| {
+            // FUNCTION_BLOCK INST_BINOP: [lhs, rhs, opcode(, flags)], opcode 10 = and
+            if blk == Some(12) && code == 2 && ops.get(2) == Some(&10) {
+                ands += 1;
+            }
+        });
+        ands
+    }
+
+    /// A pixel program that writes its lane's own number to its target, as a
+    /// console wave of 32 or of 64 lanes: the count of all lanes below this one
+    /// in the wave's low half (`lo`), in its high half (`hi`), or in both, which
+    /// is how the number of a lane of a 64-lane wave is taken.
+    fn emit_lane_number_ps(wave64: bool, lo: bool, hi: bool) -> Vec<u8> {
+        // (v_mbcnt_lo_u32_b32 v4, -1, 0;) (v_mbcnt_hi_u32_b32 v4, -1, 0 or v4;)
+        // v_cvt_f32_u32 v4, v4; exp mrt0 v4, v4, v4, v4 done vm
+        let mut words = Vec::new();
+        if lo {
+            words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128));
+        }
+        if hi {
+            words.extend_from_slice(&vop3(0x366, 4, 193, if lo { 256 + 4 } else { 128 }, 128));
+        }
+        words.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0xF,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    #[test]
+    fn wave32_pixel_lane_number_stays_in_the_console_wave() {
+        // A pixel program cannot declare its wave size, and the host may run a
+        // wave32 one in waves of 64 lanes (RADV does). Its lane's own number,
+        // `v_mbcnt_lo_u32_b32 vN, -1, x`, is 0 to 31 on the console, so the host
+        // lane is masked to the console's wave: one `and` more than the same
+        // program as wave64, whose lanes count to 63. Without it lanes 32 to 63
+        // all get 32, and glass that dithers by lane number shows bands.
+        let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
+        let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
+        assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
+        // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
+        // No lane of a console wave of 32 is past 31, so in a wave32 program it
+        // adds nothing, and with the lane masked the lowering folds it away: the
+        // lane is not read at all. Left as the host's lane, the host's lanes 32
+        // to 63 would have added 0 to 31. A wave64 program still reads it.
+        let reads_lane = |wave64| {
+            dxil_names(&emit_lane_number_ps(wave64, false, true))
+                .iter()
+                .any(|n| n == "dx.op.waveGetLaneIndex")
+        };
+        assert!(!reads_lane(false), "high half, wave32: reads the host lane");
+        assert!(reads_lane(true), "high half, wave64: no lane read");
+        // The pair, low half then high half added to it, is how a 64-lane wave's
+        // lane number is taken. Both instructions use the one masked lane: one
+        // `and` more for the two of them.
+        let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
+        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
     }
 
     #[test]

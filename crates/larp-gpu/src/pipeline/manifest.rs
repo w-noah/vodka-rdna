@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 64] = [
+const RUNTIME_ONLY: [&str; 67] = [
     "LARP_KEEP_SRV_LAYOUT",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
@@ -115,8 +115,11 @@ const RUNTIME_ONLY: [&str; 64] = [
     "LARP_TEXEVENT_THREADS",
     "LARP_STAGING_IDLE_MS",
     "LARP_DSTORAGE_STAGING_MB",
+    "LARP_THIN_BOOST",
+    "LARP_DSTORAGE_YIELD_MS",
     "LARP_JOIN_WAKE",
     "LARP_WAIT_SPIN_US",
+    "LARP_PIPELINE_EXE_HASH_FROM",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -539,8 +542,20 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// The executable's hash, or with `LARP_PIPELINE_EXE_HASH_FROM` set, that of
+/// the file it names: a test build whose changes leave pipelines alone (a
+/// log line, a counter) then keeps the blobs and manifest of the build it
+/// replaces instead of compiling every pipeline again. Never for a change to
+/// translation or pipeline descriptions: their blobs would be stale.
 fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
+    let path = match std::env::var_os("LARP_PIPELINE_EXE_HASH_FROM").filter(|v| !v.is_empty()) {
+        Some(from) => {
+            tracing::warn!(from = %PathBuf::from(&from).display(), "pipelines: blobs named by another executable's hash (LARP_PIPELINE_EXE_HASH_FROM)");
+            PathBuf::from(from)
+        }
+        None => std::env::current_exe()?,
+    };
+    let file = File::open(path)?;
     let mut hash = blake3::Hasher::new();
     hash.update_reader(file)?;
     Ok(*hash.finalize().as_bytes())

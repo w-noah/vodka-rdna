@@ -144,8 +144,10 @@ const SWEEP_FRAMES: u64 = 4;
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+/// count ([`met_since`], [`changes_in`]). A burst of more than this between
+/// two heap passes sends the pass over every slot (`crate::draw`), so it is
+/// kept large (24 bytes each).
+const LOG: usize = 32768;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -839,8 +841,17 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    // Asked on the views' paths: a stamp more than `MET_LOOK` changes old is
+    // taken as met, as it was when the log kept only that many, so the log
+    // kept long for the heap pass (`changes_in`) is not walked here.
+    if log.back().is_some_and(|c| c.0.saturating_sub(stamp) > MET_LOOK as u64) {
+        return true;
+    }
     log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
+
+/// The most changes [`met_since`] looks back over.
+const MET_LOOK: usize = 4096;
 
 /// Hashes a record's two words; and the keys of the per-list maps
 /// (`crate::host::FastMap`): pointers, addresses and small numbers, each

@@ -401,6 +401,10 @@ pub struct CopyBack {
     /// `tex_water_query_readback_step_q` (state 3): a query target's address,
     /// read right after.
     pub query_read: CallSite,
+    /// Direct calls of `LinearLayout::Init(layout, &item->desc)` where `rdx` is
+    /// `item + 8` and the reader indexes `item + 0x18` directly via
+    /// `LinearLayout::vt+0x10` (image export, full JPEG `GA411`, cropped JPEG `GA811`).
+    pub linear_layout_inits: [CallSite; 3],
     pub calls: CopyBackCalls,
     pub globals: CopyBackGlobals,
     /// The read points the check judges: `tex_water_region_map_sample_q(query,
@@ -473,6 +477,8 @@ pub struct CopyBackCalls {
     pub cmdlist_begin: usize,
     /// `j_j_xmem_free_any_allocator_0(memory)`.
     pub free: usize,
+    /// `tex_linear_layout_init_q(layout, desc)` (`0x141F7A220`).
+    pub linear_layout_init: usize,
 }
 
 /// Title globals and offsets the copy-back replacements read.
@@ -1685,6 +1691,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 30h.
         query_item_create: Function { rva: 0x292_60E0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
         query_read: CallSite { rva: 0x149_1356, bytes: [0xE8, 0xE5, 0x15, 0xB4, 0x03] },
+        linear_layout_inits: [
+            CallSite { rva: 0x249_ABBA, bytes: [0xE8, 0x61, 0xF6, 0xAD, 0xFF] },
+            CallSite { rva: 0x249_C28C, bytes: [0xE8, 0x8F, 0xDF, 0xAD, 0xFF] },
+            CallSite { rva: 0x249_C75B, bytes: [0xE8, 0xC0, 0xDA, 0xAD, 0xFF] },
+        ],
         calls: CopyBackCalls {
             bits_per_element: 0x4D9_F3C0,
             thread_id: 0x63F0,
@@ -1697,6 +1708,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             gpu_address: 0x4EC_C8F0,
             cmdlist_begin: 0x18_8430,
             free: 0x4D9_C130,
+            linear_layout_init: 0x1F7_A220,
         },
         globals: CopyBackGlobals {
             region_map_layout: 0x7EC_8940,
@@ -2194,7 +2206,7 @@ pub struct WeatherGlobals {
 /// of each becomes a `jmp rel8` with the same displacement.
 ///
 /// From Darner's vi_patch (crates/darner-loader/src/vi_patch.rs, GPL-3.0, TrustNo1,
-/// git.gtahub.st/trustno1/Darner, release v2026.12.04.01), one of ZiZc3's VI-Patch effects
+/// Darner by TrustNo1, release v2026.12.04.01), one of ZiZc3's VI-Patch effects
 /// for the PS5 build (github.com/ZiZc3/VI-Patch), by way of VIda, per Darner's notes.
 #[derive(Debug, Clone, Copy)]
 pub struct AimVignette {

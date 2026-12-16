@@ -218,7 +218,8 @@ pub fn enforced_settings(tier: Tier) -> Values {
     values.insert("upscaler".into(), "fsr".into());
     values.insert("upscaler_mode".into(), tier.upscaler_mode().into());
     values.insert("frame_generation".into(), tier.frame_generation().into());
-    values.insert("frame_generator".into(), "fsr".into());
+    // Auto: XeSS where its files are (`process::xess_generates`), else FSR.
+    values.insert("frame_generator".into(), DEFAULT.into());
     values.insert("anti_lag".into(), "off".into());
     values.insert("reflex".into(), "off".into());
     values.insert("texture_detail".into(), tier.texture_detail().into());
@@ -297,7 +298,7 @@ mod tests {
         assert_eq!(vals.get("upscaler").map(String::as_str), Some("fsr"));
         assert_eq!(vals.get("upscaler_mode").map(String::as_str), Some("quality"));
         assert_eq!(vals.get("frame_generation").map(String::as_str), Some("2x"));
-        assert_eq!(vals.get("frame_generator").map(String::as_str), Some("fsr"));
+        assert_eq!(vals.get("frame_generator").map(String::as_str), Some(DEFAULT));
         assert_eq!(vals.get("anti_lag").map(String::as_str), Some("off"));
         assert_eq!(vals.get("reflex").map(String::as_str), Some("off"));
         assert_eq!(vals.get("texture_detail").map(String::as_str), Some("default"));

@@ -157,6 +157,16 @@ fn asked() -> u32 {
     })
 }
 
+/// `LARP_XESS_FG_FORCE=1`: a test, the multiplier asked for is asked of Intel's swap chain even past the most its
+/// library says the card has (2x off Intel Arc).
+fn force_asked() -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| {
+        std::env::var("LARP_XESS_FG_FORCE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
 pub(crate) fn on() -> bool {
     asked() > 0
@@ -433,7 +443,7 @@ pub(crate) fn swap_chain(
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
+    let mut interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
     let most = props.max_supported_interpolations.saturating_add(1);
     let actual = interpolated.saturating_add(1);
     if asked() > most {
@@ -449,8 +459,36 @@ pub(crate) fn swap_chain(
     } else {
         CAPPED_TO.store(0, Relaxed);
     }
-    // SAFETY: as above.
-    unsafe { (api.set_interpolated)(fg, interpolated) };
+    // `LARP_XESS_FG_FORCE=1` (a test): past the most Intel's library says the card has, ask its swap chain for the
+    // multiplier asked anyway; where it refuses, the most it offers, as without the switch.
+    let wanted = asked() - 1;
+    let forced = force_asked() && wanted > interpolated && {
+        // SAFETY: as above.
+        let code = unsafe { (api.set_interpolated)(fg, wanted) };
+        if code == SUCCESS {
+            tracing::warn!(
+                multiplier = wanted + 1,
+                most = props.max_supported_interpolations.saturating_add(1),
+                "XeSS frame generation: past the card's most by LARP_XESS_FG_FORCE (a test; unsupported by Intel off \
+                 Arc cards: if the picture or pacing breaks, take the switch away)"
+            );
+            interpolated = wanted;
+            CAPPED_TO.store(0, Relaxed);
+            true
+        } else {
+            tracing::warn!(
+                code,
+                multiplier = wanted + 1,
+                "XeSS frame generation: Intel's library refused the multiplier LARP_XESS_FG_FORCE asked for; the most \
+                 it offers is taken"
+            );
+            false
+        }
+    };
+    if !forced {
+        // SAFETY: as above.
+        unsafe { (api.set_interpolated)(fg, interpolated) };
+    }
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
         Ok(sc) => sc,
@@ -644,4 +682,10 @@ pub(crate) fn after_present() {
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
     }
+}
+/// Intel's frame generation and latency libraries are found
+/// (`LARP_XESS_PATH`, or `xess\` or beside the program); checked without
+/// loading them.
+pub(crate) fn files_present() -> bool {
+    resolve_xess_dir().is_ok()
 }

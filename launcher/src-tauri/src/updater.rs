@@ -21,21 +21,16 @@ use crate::{config::Config, process};
 // 资产名沿用 vodka-rdna-win64.zip + SHA256SUMS.txt。
 pub const REPO: &str = "w-noah/vodka-rdna";
 
-/// Where releases are published. GitHub is asked first; the mirror on
-/// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
-/// cannot be reached or its download fails.
+/// Where releases are published: this fork's GitHub releases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum Source {
     GitHub,
-    Mirror,
 }
 
 impl Source {
     fn name(self) -> &'static str {
         match self {
             Source::GitHub => "GitHub",
-            Source::Mirror => "git.gtahub.st",
         }
     }
 
@@ -43,14 +38,12 @@ impl Source {
         match self {
             // The newest release, pre-releases included (`/releases/latest` skips those).
             Source::GitHub => format!("https://api.github.com/repos/{REPO}/releases?per_page=1"),
-            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest".to_owned(),
         }
     }
 
     fn latest_page(self) -> String {
         match self {
             Source::GitHub => format!("https://github.com/{REPO}/releases"),
-            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases/latest".to_owned(),
         }
     }
 }
@@ -73,7 +66,7 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub" or "git.gtahub.st").
+    /// Which release host this came from ("GitHub").
     pub source: String,
 }
 
@@ -290,8 +283,6 @@ fn check_source(source: Source) -> Result<UpdateInfo> {
             .into_iter()
             .next()
             .context("vodka-rdna has no release yet")?,
-        Source::Mirror => serde_json::from_str(&body)
-            .with_context(|| format!("Parsing the {name} release metadata"))?,
     };
     let latest_version = release
         .tag_name
@@ -829,19 +820,8 @@ mod tests {
             "https://objects.githubusercontent.com/abc/vodka-win64.zip"
         ));
         assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
-        assert!(!allowed_update_url("https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"));
-        assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
+        assert!(!allowed_update_url("https://mirror.example/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"));
+        assert!(!allowed_update_url("https://github.com.evil.example/x.zip"));
         assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
-    }
-
-    /// Network: `cargo test -- --ignored mirror_release_is_usable`.
-    #[test]
-    #[ignore]
-    fn mirror_release_is_usable() {
-        let info = check_source(Source::Mirror).expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
-        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
-        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
     }
 }

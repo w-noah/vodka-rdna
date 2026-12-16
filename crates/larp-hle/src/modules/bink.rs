@@ -194,12 +194,14 @@ fn skipped(movie: *mut Movie) -> bool {
             !looping || mode == Mode::All as u8
         };
         let skip = m.frames > 0 && wanted;
+        let primed = skip && prime(movie);
         tracing::info!(
             width = m.width,
             height = m.height,
             frames = m.frames,
             looping,
             skip,
+            primed,
             "Bink movie"
         );
         skip
@@ -214,6 +216,27 @@ fn skipped(movie: *mut Movie) -> bool {
         }
     }
     skip
+}
+
+/// `BinkDoFrame` in [`NAMES`].
+const DO_FRAME: usize = 3;
+
+/// Decodes the skipped `movie`'s first frame into its frame buffers, once,
+/// before it is put on its last frame; whether it did.
+///
+/// The title draws a movie's frame buffers at least once before its
+/// end-of-movie check ends it. Of a skipped movie nothing would ever be
+/// decoded into them: they hold zeros, and zero Y, Cr and Cb is a green
+/// picture, a green flash on pressing start (the intro). The first frame
+/// (black in the title's movies) is what is drawn instead. The first call
+/// of a wrapper for a movie comes from the title's player loop, after it
+/// registered its frame buffers and before any decode of its is in flight.
+fn prime(movie: *mut Movie) -> bool {
+    if ORIGINALS[DO_FRAME].load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    forward(DO_FRAME, movie, 0, 0, 0);
+    true
 }
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {

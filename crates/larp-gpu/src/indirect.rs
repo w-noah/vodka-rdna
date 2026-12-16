@@ -706,6 +706,48 @@ pub(crate) fn guarded(hash: &str) -> bool {
     GUARDED.binary_search(&hash).is_ok()
 }
 
+/// `LARP_GUARD_MESH_INDIRECT=1`: indirect mesh dispatches go through the clamp
+/// ([`bound_mesh`]) instead of running the title's records as they are. Off by
+/// default. RX 7900 XT hangs (device removed, no page fault) stop inside
+/// indirect mesh draws; a record the title has not filled (all ones) asks for
+/// four billion groups.
+pub(crate) fn mesh_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_GUARD_MESH_INDIRECT").is_ok_and(|s| s.trim() == "1");
+        if on {
+            tracing::info!(
+                "indirect mesh dispatches go through the argument clamp (LARP_GUARD_MESH_INDIRECT=1): a record over \
+                 65,535 groups runs empty, y and z are cut to 1, and the list's budget bounds the rest"
+            );
+        }
+        on
+    })
+}
+
+/// [`mesh_guard_enabled`]: the `records` mesh records at `src` (each `stride`
+/// bytes, a count at `count` if given) clamped into the list's scratch
+/// space, as [`bound_guarded`] does for dispatches. The clamp's mesh branch
+/// runs a record over 65,535 groups empty, cuts y and z to 1, and charges
+/// 128 threads a group to the list's budget; the largest group count asked
+/// goes to the budget words the host reports ("indirect mesh dispatches").
+pub(crate) fn bound_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    stride: u32,
+    records: u32,
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (MESH_KIND, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
+/// The clamp's kind for a mesh record (`draw.rs`'s `MESH`).
+const MESH_KIND: u32 = 10;
+
 /// Copy the active records into list-owned scratch space. Preserve the
 /// caller's count buffer and stride, and reuse the existing GPU budget.
 pub(crate) fn bound_guarded(
@@ -966,6 +1008,16 @@ mod tests {
         assert_eq!(validate_layout((1, 16, 1), 0, None), None);
         assert_eq!(validate_layout((0, 16, 1), 2, None), None);
         assert_eq!(validate_layout((0, 16, 1), 0, Some(2)), None);
+    }
+
+    #[test]
+    fn validate_layout_accepts_mesh_records_for_the_mesh_guard() {
+        // `bound_mesh`: three dwords a record (x, y, z), or a longer stride.
+        assert_eq!(validate_layout((MESH_KIND, 12, 4), 0, None), Some(48));
+        assert_eq!(validate_layout((MESH_KIND, 16, 2), 4, Some(8)), Some(32));
+        assert_eq!(validate_layout((MESH_KIND, 8, 1), 0, None), None);
+        assert_eq!(validate_layout((MESH_KIND, 14, 1), 0, None), None);
+        assert_eq!(validate_layout((MESH_KIND, 12, 1), 2, None), None);
     }
 
     #[test]

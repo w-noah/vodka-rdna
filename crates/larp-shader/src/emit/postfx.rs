@@ -1,5 +1,5 @@
 //! Ported from Darner (crates/darner-shader/src/emit/postfx.rs, GPL-3.0, TrustNo1,
-//! git.gtahub.st/trustno1/Darner, release v2026.12.04.01). Darner ported it from VIda
+//! Darner by TrustNo1, release v2026.12.04.01). Darner ported it from VIda
 //! (`victory-shader`'s `emit`), the vignette from a VIctory-MTrv0-Ultra build (2026-11-29), per
 //! Darner's notes, and the gradient after ZiZc3's VI-Patch "No Dark Edges". The matchers are
 //! Darner's, shape for shape and constant for constant; its whole-screen overlay strip is not

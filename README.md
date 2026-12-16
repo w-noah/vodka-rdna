@@ -28,7 +28,7 @@
    powershell -ExecutionPolicy Bypass -File .\play.ps1 -Game 'D:\Games\YourGameFolder'
    ```
 
-   The game folder is the one that holds `game_scarlett_master.exe`. It is remembered, so later starts need only `.\play.ps1`.
+   The game folder is the one that holds `MicrosoftGame.config` and the executable it names. It is remembered, so later starts need only `.\play.ps1`.
 4. **The first start**
    - It downloads VODKA's replacement shaders from [VODKA's own v0.6.1 release](https://github.com/skuza-oss/vodka/releases/tag/v0.6.1), and Microsoft's Direct3D 12 runtime and AMD FidelityFX from their publishers (`get-runtimes.ps1`, which checks each file against a pinned SHA-256; the launcher does the same on its Runtimes page). This repository and its releases hold no shaders.
    - The release's `play.ps1` and the launcher keep the shaders in `shader-replace` beside `vodka.exe`.
@@ -87,6 +87,8 @@ VODKA never checked for an AMD card, so none of the workarounds larp's AMD build
 
 For GPU hangs around indirect lighting work, set `$env:LARP_GUARD_RT_DISPATCH = '1'` before launch. This routes 21 selected compute programs through the existing GPU argument clamp. It adds a compute pass and can drop invalid or over-budget work. Check the log for `RT lighting dispatch guard recorded` and compare the same save with the variable unset. This diagnostic option is off by default and does not address invalid memory references.
 
+For hangs inside indirect mesh draws (seen on RX 7900 XT), set `$env:LARP_GUARD_MESH_INDIRECT = '1'` before launch. Indirect mesh draws then go through the same clamp: a record over 65,535 groups runs empty and y and z are cut to 1. Check the log for `indirect mesh guard recorded`. Off by default.
+
 ## Requirements
 
 - **An AMD Radeon card** with Direct3D 12, Shader Model 6.6 and hardware ray tracing. Tested on an RX 7900 XTX only. On NVIDIA, use [VODKA](https://github.com/skuza-oss/vodka) itself.
@@ -118,7 +120,7 @@ $env:LARP_MFG_UNLOCKER = Join-Path $PWD.Path 'mfg\MFGUnlocker.dll'
 $env:LARP_FSR_PATH = Join-Path $PWD.Path 'fsr'
 $env:LARP_RESOLUTION = '1920x1080'
 $env:LARP_FRAME_RATE = '60'
-.\vodka.exe run 'F:\Games\Xbox Series Title\game_scarlett_master.exe' --execute --console series-s
+.\vodka.exe run 'F:\Games\Xbox Series Title\title.exe' --execute --console series-s
 ```
 
 Run `.\vodka.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
@@ -262,7 +264,11 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | Variable | Effect |
 | --- | --- |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
-| `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
+| `LARP_THIN_PRIORITY=demand` | Default. List translator threads run at normal priority and are raised only while the game waits on them. `above` keeps them raised all the time (the behavior before this change); `normal` never raises them and restores the Windows power policy. |
+| `LARP_THIN_BOOST=highest` | Raise an awaited translator above the game's own threads instead of level with them. |
+| `LARP_DSTORAGE_YIELD_MS=4` | While the game waits on list translators, decompression workers pause up to this many milliseconds (20 at most) between reads. Off by default. |
+| `LARP_HEAP_PASS_HELPERS=0` | Remake heap buffer views on the pass's own thread only. A number sets the helper thread count (default: half the CPU cores, 2–6). |
+| `LARP_VIEW_STRIPES=0` | Use one lock for all buffer views instead of striped locks. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
@@ -293,8 +299,8 @@ vodka-rdna is licensed under **GPL-3.0-or-later**, as VODKA is. Third-party sour
 - **larpcity/larp**'s AMD builds, **iceboerg00/larp-amd** and **ReVictory-RDNA3** provided the AMD workarounds ported here. [larpcity/larp](https://github.com/larpcity/larp), [ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3).
 - **VIctory**, by Marvisak and contributors, provides the original Xbox Series compatibility layer. [VIctory](https://github.com/Marvisak/VIctory).
 - **XCL**, by ivall and contributors, served as a reference for title behavior. The resulting fixes were written in VIctory's code. [XCL](https://github.com/ivall/xcl).
-- **Darner**, by TrustNo1 and contributors, provided mouse and keyboard bindings, 1:1 mouse look, map and menu hooks, and post-processing shader/hook strips (`depth_of_field`, `vignette`, `aim_vignette`, `dark_edges`, originally by way of VIda and ZiZc3's VI-Patch) ported from `v2026.12.04.01`. Darner also provided the benchmark baseline. [Darner](https://git.gtahub.st/TrustNo1/Darner).
-- **larp (CNF build)** and its contributors provided the direct source base for this fork. [CNF-larp-GTA-6](https://github.com/roystonfernz21/CNF-larp-GTA-6).
+- **Darner**, by TrustNo1 and contributors, provided mouse and keyboard bindings, 1:1 mouse look, map and menu hooks, and post-processing shader/hook strips (`depth_of_field`, `vignette`, `aim_vignette`, `dark_edges`, originally by way of VIda and ZiZc3's VI-Patch) ported from `v2026.12.04.01`. Darner also provided the benchmark baseline.
+- **larp (CNF build)** and its contributors provided the direct source base for this fork.
 - **Community Enhanced larp** (`gamingwithhomie/larp`) and its contributors provided several ported correctness, stability, performance, and screen-effect toggles (save recovery, indirect-record validation, BC7 dictionary decoding, GPU buffer sync/readback, `Wait32BitValueX` mask, Chapter 1 hang fix, upload deduplication, VRAM/RT/query optimizations, and PR #591 screen-effect wiring). [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 - **VI-Ultrawide**, by outcome, provides ultrawide and any-resolution support with a scaled HUD (v0.1.9, built in as `crates/larp-ultrawide`). [outcome/VI-Ultrawide](https://github.com/outcome/VI-Ultrawide).
 - **Universal MFG-Unlocker** (`dashdogy/MFG-Unlocker`), downloaded on demand with pinned SHA-256 verification by the launcher and `scripts/get-runtimes.ps1`, unlocks native Streamline DLSS Frame Generation on RTX 20/30/40 GPUs. [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).

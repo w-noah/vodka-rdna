@@ -524,7 +524,7 @@ fn write_locale_wide(locale: &str, out: *mut u16, cap: i32) -> i32 {
 }
 
 /// `int GetUserDefaultLocaleName(LPWSTR lpLocaleName, int cchLocaleName)`:
-/// GTA VI calls this at startup (followed by `LocaleNameToLCID`) to choose its
+/// The game calls this at startup (followed by `LocaleNameToLCID`) to choose its
 /// in-game text/subtitle language. Overrides with `LARP_GAME_LANGUAGE` when set.
 pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, cap: i32) -> i32 {
     if let Some(locale) = game_language_override() {

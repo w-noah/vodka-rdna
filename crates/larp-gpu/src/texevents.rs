@@ -1222,8 +1222,35 @@ fn texevent_shard_for(address: u64, shards: usize) -> usize {
     if shards <= 1 {
         return 0;
     }
-    let mixed = (address >> 12) ^ (address >> 24);
-    (mixed as usize) % shards
+    let mut x = address >> 12;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as usize) % shards
+}
+
+struct TexeventShard {
+    queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
+    more: std::sync::Condvar,
+}
+
+fn texevent_shard_worker(shard: Arc<TexeventShard>) {
+    crate::host::frame_thread();
+    loop {
+        let next = {
+            let q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = shard
+                .more
+                .wait_while(q, |q| q.is_empty())
+                .unwrap_or_else(|e| e.into_inner());
+            q.pop_front()
+        };
+        if let Some(item) = next {
+            read_late(&item, false);
+        }
+    }
 }
 
 /// Hands `late` to a small sharded pool of texture worker threads (started on
@@ -1231,44 +1258,35 @@ fn texevent_shard_for(address: u64, shards: usize) -> usize {
 /// submissions while all updates for the same texture stay strictly in-order.
 /// Ported from MrEikka/jaxe & VictoryX-dev/Revive#107 (GPL-3.0-or-later).
 fn send_late(late: &Arc<Late>) {
-    struct Shard {
-        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
-        more: std::sync::Condvar,
-    }
-    static POOL: OnceLock<Vec<Arc<Shard>>> = OnceLock::new();
+    static POOL: OnceLock<Vec<Arc<TexeventShard>>> = OnceLock::new();
     let shards = POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         let raw = std::env::var("LARP_TEXEVENT_THREADS").ok();
         let count = texevent_threads_for(logical, raw.as_deref());
         let mut shards = Vec::with_capacity(count);
         for i in 0..count {
-            let shard = Arc::new(Shard {
+            let shard = Arc::new(TexeventShard {
                 queue: Mutex::new(std::collections::VecDeque::new()),
                 more: std::sync::Condvar::new(),
             });
             let s = shard.clone();
-            let work = move || {
-                crate::host::frame_thread();
-                loop {
-                    let next = {
-                        let mut q = s.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if let Some(item) = q.pop_front() {
-                                break item;
-                            }
-                            q = s.more.wait(q).unwrap_or_else(|e| e.into_inner());
-                        }
-                    };
-                    read_late(&next, false);
-                }
-            };
-            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
+            match std::thread::Builder::new()
+                .name(format!("larp-textures-{i}"))
+                .spawn(move || texevent_shard_worker(s))
+            {
                 Ok(_) => shards.push(shard),
                 Err(e) if shards.is_empty() => {
                     tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
                     return Vec::new();
                 }
-                Err(_) => break,
+                Err(e) => {
+                    tracing::warn!(
+                        worker = i,
+                        requested = count,
+                        "texture events: failed to spawn worker thread, continuing with fewer workers: {e}"
+                    );
+                    break;
+                }
             }
         }
         tracing::info!(workers = shards.len(), "texture events: sharded texture worker pool started (LARP_TEXEVENT_THREADS)");
@@ -5623,5 +5641,11 @@ mod arena_tests {
         assert_eq!(s1, s2);
         assert!(s1 < 4);
         assert_eq!(super::texevent_shard_for(0x1234_5000, 1), 0);
+        // 64 KiB-aligned addresses within one 16 MiB range distribute across all 4 shards.
+        let mut seen = [false; 4];
+        for i in 0..16u64 {
+            seen[super::texevent_shard_for(0x1000_0000 + i * 0x1_0000, 4)] = true;
+        }
+        assert_eq!(seen, [true; 4]);
     }
 }

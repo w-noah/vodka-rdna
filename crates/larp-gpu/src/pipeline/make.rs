@@ -140,6 +140,28 @@ fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
     }
 }
 
+/// The card's use, in tenths of its budget, past which no more pipelines
+/// are kept at startup: the rest load on demand. Each kept host pipeline's
+/// code lies in the card's memory in no pool (`crate::cardmem`'s summary),
+/// and the RAM floors above never see it. `drawn-pipelines.txt` grows with
+/// every session, so a warm start kept thousands more than the first
+/// (`drawn_preloads` 12 on one start, 3,804 after a 2.5 h session) before
+/// the world loaded. They took the room the world's copies are placed in
+/// (`cardmem::may_place`, under four fifths), which went to the PC's
+/// memory instead. With frame generation's context on top, an 8-12 GB card
+/// was removed (0x887A0006) on the warm start only. Six tenths leaves the
+/// copies a fifth of the budget under their own cap.
+const PRELOAD_CARD_TENTHS: u64 = 6;
+
+/// Whether the card's `(budget, used)` leaves room to keep another
+/// preloaded pipeline ([`PRELOAD_CARD_TENTHS`]). With no figures, it does.
+fn card_allows_preload(card: Option<(u64, u64)>) -> bool {
+    match card {
+        Some((budget, used)) => used <= budget / 10 * PRELOAD_CARD_TENTHS,
+        None => true,
+    }
+}
+
 // Tequila's optional broader retention, with the same physical and commit
 // safeguards as normal preloading. Quad variants are substantially more
 // expensive, so only the explicit "all" mode includes them.
@@ -175,6 +197,8 @@ static PRELOAD_RAM_CHECKS: AtomicU64 = AtomicU64::new(0);
 static PRELOAD_UNSEEN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 static PRELOAD_DRAWN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// The card's memory, not RAM, stopped the preload ([`card_allows_preload`]).
+static PRELOAD_CARD_STOPPED: AtomicBool = AtomicBool::new(false);
 
 fn preload_allowed_for(tier: u8) -> bool {
     let mode = preload_no_depth_mode();
@@ -202,6 +226,22 @@ fn preload_allowed_for(tier: u8) -> bool {
                     avail_commit_mb = commit_mb,
                     avail_phys_mb = phys_mb,
                     "pipelines: RAM headroom reached preload safety floor; remaining unseen graphics_no_depth PSOs will load on demand"
+                );
+            }
+            PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let card = crate::cardmem::figures().map(|f| (f.budget, f.used));
+        if !card_allows_preload(card) {
+            PRELOAD_CARD_STOPPED.store(true, Ordering::Relaxed);
+            if !exhausted.swap(true, Ordering::Relaxed) {
+                let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+                tracing::info!(
+                    tier,
+                    card_used_mb = used_mb,
+                    card_budget_mb = budget_mb,
+                    ceiling_mb = (budget_mb / 10) * PRELOAD_CARD_TENTHS,
+                    "pipelines: card memory reached the preload ceiling; the remaining preloads load on demand"
                 );
             }
             PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -1507,6 +1547,7 @@ fn progress() {
                         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
                         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
                         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
+                        preload_card_stopped = PRELOAD_CARD_STOPPED.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     super::shed_dxil();
@@ -2538,5 +2579,19 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn preloads_stop_at_six_tenths_of_the_card_budget() {
+        // An 8 GB card's budget, as the system gives it.
+        let budget = 71 * GIB / 10;
+        let ceiling = budget / 10 * PRELOAD_CARD_TENTHS;
+        assert!(card_allows_preload(Some((budget, 2 * GIB))));
+        assert!(card_allows_preload(Some((budget, ceiling))));
+        assert!(!card_allows_preload(Some((budget, ceiling + 1))));
+        assert!(!card_allows_preload(Some((budget, budget))));
+        // The world's copies keep a fifth of the budget under their own cap.
+        assert_eq!(budget / 10 * 8 - ceiling, budget / 10 * 2);
+        assert!(card_allows_preload(None), "no figures: the RAM floors alone decide");
     }
 }

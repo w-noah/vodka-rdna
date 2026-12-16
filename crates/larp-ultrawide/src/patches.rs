@@ -1,4 +1,4 @@
-//! The GTA VI v1.0.2.1 patches. Each group is one function returning (rva, expected bytes, new bytes) edits;
+//! The game v1.0.2.1 patches. Each group is one function returning (rva, expected bytes, new bytes) edits;
 //! `patch_list` collects the groups the options ask for and checks every expected byte first (a different
 //! game build, or an exe that is already patched, changes nothing). To add a fix: write a group function,
 //! call it from `patch_list` under its option, add the key to options.rs.
@@ -959,7 +959,19 @@ pub fn wanted(o: &Options) -> bool {
     o.res.is_some() || o.fov.is_some() || o.disable_upscaling != DisableUpscaling::Off
 }
 
-/// game_dir from victory.toml (VICTORY_CONFIG, the working directory, or next to this dll).
+/// The first `<Executable Name="...">` of a title manifest, when it is a bare `.exe` file name.
+fn manifest_exe(t: &str) -> Option<&str> {
+    let tag = &t[t.find("<Executable ")?..];
+    let tag = &tag[..tag.find('>')?];
+    let at = tag.find("Name=")? + 5;
+    let quote = tag[at..].chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let rest = &tag[at + 1..];
+    let name = &rest[..rest.find(quote)?];
+    (!name.is_empty() && !name.contains(['/', '\\', ':']) && name.to_ascii_lowercase().ends_with(".exe")).then_some(name)
+}
+
+/// The executable that game_dir's manifest names; game_dir from victory.toml (VICTORY_CONFIG, the working
+/// directory, or next to this dll).
 fn game_exe() -> Option<PathBuf> {
     let cands = [std::env::var_os("VICTORY_CONFIG").map(PathBuf::from), Some(PathBuf::from("victory.toml")), Some(dll_dir().join("victory.toml"))];
     for c in cands.into_iter().flatten() {
@@ -967,7 +979,9 @@ fn game_exe() -> Option<PathBuf> {
             for l in t.lines() {
                 if let Some((k, v)) = l.split_once('=') && k.trim() == "game_dir" {
                     let v = v.trim().trim_matches(|c| c == '\'' || c == '"');
-                    return Some(PathBuf::from(v).join("game_scarlett_master.exe"));
+                    let dir = PathBuf::from(v);
+                    let manifest = std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok()?;
+                    return Some(dir.join(manifest_exe(&manifest)?));
                 }
             }
         }
@@ -1295,7 +1309,7 @@ mod tests {
         // Known build is accepted even without scanning sections
         assert!(super::is_game_image((0x6AF783D4, 0xB06D000), &read));
         // Unknown build with .exe export name is accepted
-        img[0x240..0x240 + 25].copy_from_slice(b"game_scarlett_master.exe\0");
+        img[0x240..0x240 + 25].copy_from_slice(b"some_console_title_x.exe\0");
         assert!(super::is_game_image((0x11111111, 0xB06D000), &|rva, n| img.get(rva..rva + n).map(|b| b.to_vec())));
         // Unknown build with .xbld section is accepted even without export name
         img[0x240..0x240 + 16].copy_from_slice(b"nvgpucomp64.dll\0");
@@ -1334,7 +1348,7 @@ mod output_tests {
     fn output_dump() {
         let (at, old, new) = super::output(7680, 4320);
         assert_eq!((at, old.len(), new.len()), (0x224352b, 61, 61));
-        std::fs::write("/tmp/out_patch.bin", &new).unwrap();
+        std::fs::write(std::env::temp_dir().join("out_patch.bin"), &new).unwrap();
     }
 
     #[test]

@@ -380,6 +380,44 @@ mod tests {
     }
 
     #[test]
+    fn place_with_gone_returns_replaced_heap_on_rollover_and_failure() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let p1 = slabs.place_with_gone(LARGEST, true, SLACK, || Some(10));
+        assert!(p1.gone.is_none());
+        let (_h1, _at1, placed1) = p1.placed.unwrap();
+
+        // Fill the rest of heap 10 until rollover replaces it.
+        let mut live = vec![placed1];
+        let mut rolled = None;
+        for _ in 0..32 {
+            let next = slabs.place_with_gone(LARGEST, true, SLACK, || Some(20));
+            if next.gone.is_some() {
+                rolled = Some(next);
+                break;
+            }
+            live.push(next.placed.unwrap().2);
+        }
+        let rolled = rolled.expect("heap 10 should roll over");
+        assert_eq!(rolled.gone, Some(10));
+        assert_eq!(rolled.placed.as_ref().unwrap().0, 20);
+        drop(rolled);
+
+        // Even when `make` fails after taking `now`, the replaced heap is returned in `gone`.
+        let mut slabs2 = Slabs::<u32> { counts: counts(), now: None };
+        let mut hold = Vec::new();
+        for _ in 0..16 {
+            let p = slabs2.place_with_gone(LARGEST, true, SLACK, || Some(99));
+            if let Some((_, _, g)) = p.placed {
+                hold.push(g);
+            }
+        }
+        let failed = slabs2.place_with_gone(LARGEST, true, SLACK, || None);
+        assert!(failed.placed.is_none());
+        assert_eq!(failed.gone, Some(99));
+    }
+
+    #[test]
     fn over_target_reuses_current_slab_without_growing_a_new_one() {
         let c = counts();
         let mut slabs = Slabs::<u32> { counts: c, now: None };

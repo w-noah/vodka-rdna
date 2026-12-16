@@ -203,6 +203,9 @@ fn build() -> &'static [u8; 32] {
         // for them then) plus its reported max wave size for wave-bound folds:
         // known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // And the effective value of `LARP_JOIN_EDGES` (defaults on on Windows,
+        // off under Wine even when the environment variable is unset).
+        hash.update(&[u8::from(larp_shader::emit::join_edges())]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         hash_amd_settings(&mut hash);

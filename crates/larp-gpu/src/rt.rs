@@ -1346,6 +1346,41 @@ fn keep_holds(list: &HostList, holds: &Arc<Holds>) {
     }
 }
 
+/// The reserved-buffer spans in `thing`, one of the things a list holds ([`HostList::hold`]), for
+/// `crate::sparse::check`: a span itself ([`keep_span`]), what a top level holds ([`Held`]), a
+/// range of the positions' pool, the ranges a top level holds, or a structure replaced while the
+/// list was recorded. Anything else names none.
+pub(crate) fn held_spans(thing: &(dyn std::any::Any + Send), out: &mut Vec<crate::sparse::SpanRef>) {
+    fn range(r: &Range, out: &mut Vec<crate::sparse::SpanRef>) {
+        if let Some(s) = &r.span {
+            out.push(s.chunks());
+        }
+    }
+    fn holds(h: &Holds, out: &mut Vec<crate::sparse::SpanRef>) {
+        out.extend(h.spans.iter().map(|s| s.chunks()));
+    }
+    if let Some(s) = thing.downcast_ref::<Arc<Span>>() {
+        out.push(s.chunks());
+    } else if let Some(Held(h)) = thing.downcast_ref::<Held>() {
+        holds(h, out);
+    } else if let Some(r) = thing.downcast_ref::<Arc<Range>>() {
+        range(r, out);
+    } else if let Some(pair) = thing.downcast_ref::<[Arc<Range>; 2]>() {
+        pair.iter().for_each(|r| range(r, out));
+    } else if let Some(v) = thing.downcast_ref::<Arc<Vec<Arc<Range>>>>() {
+        v.iter().for_each(|r| range(r, out));
+    } else if let Some(s) = thing.downcast_ref::<Structure>() {
+        out.extend([&s.span, &s.prev_span].into_iter().flatten().map(|p| p.chunks()));
+        [&s.holds, &s.prev_holds].into_iter().flatten().for_each(|h| holds(h, out));
+        if let Some(r) = &s.range {
+            range(r, out);
+        }
+        if let Some(v) = &s.ranges {
+            v.iter().for_each(|r| range(r, out));
+        }
+    }
+}
+
 /// `list` keeps the span of a structure's bytes (if it has one) until it is reset: once.
 fn keep_span(list: &HostList, span: &Option<Arc<Span>>) {
     if let Some(span) = span
@@ -2446,7 +2481,12 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         answer_off(list, count, descs as u64);
         return;
     }
-    let Some(ready) = ready() else { return };
+    let ready = {
+        let _z = larp_tracy::zone!("rt built: ready");
+        ready()
+    };
+    let Some(ready) = ready else { return };
+    larp_tracy::message!("rt built: {count} descriptions");
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
@@ -2457,9 +2497,16 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        let made = {
+            let _z = larp_tracy::zone!("rt built: job");
+            job(dest, d + 8)
+        };
+        if let Some(mut job) = made {
             job.posts = posts;
-            size_job(ready, &mut job);
+            {
+                let _z = larp_tracy::zone!("rt built: size_job");
+                size_job(ready, &mut job);
+            }
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
@@ -2473,8 +2520,16 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            let Some(placement) = placed(dest, need, job.top, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
+            let placement = {
+                let _z = larp_tracy::zone!("rt built: placed", "{need} B top={}", job.top);
+                placed(dest, need, job.top, what)
+            };
+            let Some(placement) = placement else { continue };
+            let scratch = {
+                let _z = larp_tracy::zone!("rt built: title_scratch");
+                title_scratch(dest, scratches[i as usize], &ordered_scratches)
+            };
+            let Some(scratch) = scratch else { continue };
             if let Placement::Block(block, span) = placement {
                 job.block = Some(block);
                 job.span = span.map(|s| (s, need));
@@ -2483,6 +2538,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             jobs.push(job);
         }
     }
+    let _z = larp_tracy::zone!("rt built: record");
     record(list, jobs, false);
 }
 
@@ -3478,10 +3534,18 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if jobs.is_empty() {
         return;
     }
-    let Some(ready) = made() else { return };
+    let ready = {
+        let _z = larp_tracy::zone!("rt record: made");
+        made()
+    };
+    let Some(ready) = ready else { return };
+    let _with = larp_tracy::zone!("rt record: with_recording (all)");
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        for (copy, at, len) in &copies {
-            copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+        {
+            let _z = larp_tracy::zone!("rt record: refresh", "{} copies", copies.len());
+            for (copy, at, len) in &copies {
+                copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+            }
         }
         let passes = record_jobs(ready, l, jobs, rehydrate);
         if passes {

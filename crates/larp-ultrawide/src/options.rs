@@ -2,7 +2,7 @@
 use crate::sys::dll_dir;
 
 const INI_NAME: &str = "uw-options.ini";
-const HEADER: &str = "// GTA VI ultrawide options for VIctory. Edit, save, then start the game again.
+const HEADER: &str = "// Ultrawide options for VIctory. Edit, save, then start the game again.
 // Anything left empty (or missing) is ignored: its effect is simply not applied.
 // This file is created once; updates only add options that are missing, they never change your values.
 ";

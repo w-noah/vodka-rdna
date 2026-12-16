@@ -895,7 +895,7 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             if is_zh {
                 "原生 PC 操控增强：滚轮切枪、H 车灯、G 快捷投掷、X 换肩、Ctrl 下潜、右键车内瞄准。"
             } else {
-                "Surgical GTA VI native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim."
+                "Surgical native game controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim."
             },
         ),
         ControlRow::WheelWeaponSwitch => (
@@ -928,23 +928,23 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             (label, mnk::format_binding(m.key), when_rebind, about)
         }
         ControlRow::ApplyStandardPreset => (
-            if is_zh { "键位预设: GTA VI 标准方案 (Standard)" } else { "Preset: GTA VI Standard" },
+            if is_zh { "键位预设: 标准方案 (Standard)" } else { "Preset: Standard" },
             fmt_val("press Enter"),
             when_now,
             if is_zh {
                 "仅更新 A/B/X/LS/View/Sprint 匹配游戏内默认方案 (保留灵敏度与其他设置)。"
             } else {
-                "Updates A/B/X/LS/View/Sprint for GTA VI Standard (preserves sensitivity & other settings)."
+                "Updates A/B/X/LS/View/Sprint for Standard (preserves sensitivity & other settings)."
             },
         ),
         ControlRow::ApplyClassicPreset => (
-            if is_zh { "键位预设: GTA V 默认 (经典/Classic)" } else { "Preset: GTA V Default (Classic)" },
+            if is_zh { "键位预设: 经典方案 (Classic)" } else { "Preset: Classic" },
             fmt_val("press Enter"),
             when_now,
             if is_zh {
-                "仅更新 A/B/X/LS/View/Sprint 匹配 GTA V 默认键位与游戏内 Classic 方案 (保留灵敏度与其他设置)。"
+                "仅更新 A/B/X/LS/View/Sprint 匹配经典键位与游戏内 Classic 方案 (保留灵敏度与其他设置)。"
             } else {
-                "Updates A/B/X/LS/View/Sprint for GTA V Default / Classic (preserves sensitivity & other settings)."
+                "Updates A/B/X/LS/View/Sprint for Classic (preserves sensitivity & other settings)."
             },
         ),
         ControlRow::ResetDefaults => (
@@ -973,9 +973,9 @@ fn show_controls(s: &State) {
             span(
                 1,
                 if is_zh {
-                    "实时键鼠设置 (默认 GTA V 键位 / Classic 方案；底部可切换 GTA VI 标准预设)。"
+                    "实时键鼠设置 (默认经典键位 / Classic 方案；底部可切换标准预设)。"
                 } else {
-                    "Live Mouse & Keyboard (GTA V / Classic default; GTA VI Standard preset below)."
+                    "Live Mouse & Keyboard (Classic default; Standard preset below)."
                 },
                 Tone::Dim,
             ),

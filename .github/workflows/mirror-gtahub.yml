@@ -1,0 +1,52 @@
+name: Mirror to git.gtahub.st
+
+# Copies this repository to https://git.gtahub.st/VGLALALA/vodka-rdna
+# (scripts/mirror-release.ps1): every push sends all branches and tags; every published or
+# edited release also sends that release with its notes and assets. Needs the GTAHUB_TOKEN
+# secret: an access token of the VGLALALA account on git.gtahub.st with the write:repository
+# scope.
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to copy (empty = every release)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-gtahub
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'VGLALALA/vodka-rdna'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Copy branches, tags and release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GTAHUB_TOKEN: ${{ secrets.GTAHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          if (-not $env:GTAHUB_TOKEN) { throw 'Set the GTAHUB_TOKEN repository secret first.' }
+          $url = 'https://git.gtahub.st/VGLALALA/vodka-rdna.git'
+          if ($env:EVENT -eq 'push') {
+            # Code only; releases follow on their own release event.
+            ./scripts/mirror-release.ps1 -GitUrl $url -SkipReleases
+          } else {
+            $tags = if ($env:TAG) { @($env:TAG) } else { @() }
+            ./scripts/mirror-release.ps1 -GitUrl $url -Tag $tags
+          }

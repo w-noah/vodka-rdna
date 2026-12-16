@@ -110,7 +110,7 @@ impl Default for Bindings {
             ("MoveLeft", &["A"][..]),
             ("MoveRight", &["D"][..]),
             // Default is empty because A = Shift, Enter maps Shift directly to
-            // Sprint on the GTA V (Classic) scheme without crouching.
+            // Sprint on the Classic scheme without crouching.
             ("Sprint", &[][..]),
             ("RT", &["Mouse1"][..]),
             ("LT", &["Mouse2"][..]),
@@ -676,7 +676,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_bindings_roundtrip_and_preserve_rockstar_pc_defaults() {
+    fn default_bindings_roundtrip_and_preserve_pc_defaults() {
         let def = Bindings::default();
         let text = format_ini(&def);
         assert!(text.contains("Prompts = auto"));

@@ -28,7 +28,7 @@
    powershell -ExecutionPolicy Bypass -File .\play.ps1 -Game 'D:\Games\YourGameFolder'
    ```
 
-   游戏文件夹就是包含 `game_scarlett_master.exe` 的那个文件夹。路径会被记住，以后只需运行 `.\play.ps1`。
+   游戏文件夹就是包含 `MicrosoftGame.config` 及其所指 exe 的那个文件夹。路径会被记住，以后只需运行 `.\play.ps1`。
 4. **第一次启动**
    - 脚本会从 [VODKA 自己的 v0.6.1 发布](https://github.com/skuza-oss/vodka/releases/tag/v0.6.1) 下载 VODKA 的替换着色器，并从微软和 AMD 官方下载 Direct3D 12 运行时和 AMD FidelityFX（`get-runtimes.ps1`，每个文件都会核对固定的 SHA-256；启动器的“运行库”页面也一样）。本仓库和它的发布包里不含任何着色器。
    - 然后游戏窗口打开，在开始界面编译着色器和管线。在 Ryzen 7 9800X3D 上大约 10 分钟，最长可能 25 分钟。在开始界面按 A（或回车）；编译完成后游戏会继续。

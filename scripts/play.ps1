@@ -7,7 +7,7 @@ the latest replacement shaders from OG VODKA's latest release (skuza-oss/vodka),
 start it downloads Microsoft's Direct3D 12 runtime and AMD FidelityFX with get-runtimes.ps1.
 Then it starts the game.
 .PARAMETER Game
-Your copy of the game: its folder, or game_scarlett_master.exe in it. Asked for once and
+Your copy of the game: its folder (the one with MicrosoftGame.config), or its executable. Asked for once and
 remembered in play.txt beside vodka.exe.
 .PARAMETER Console
 series-x (default) or series-s. Series S needs less card memory.
@@ -36,8 +36,15 @@ if (-not (Test-Path -LiteralPath $exe)) { throw "vodka.exe is not beside this sc
 $note = Join-Path $here 'play.txt'
 if (-not $Game -and (Test-Path -LiteralPath $note)) { $Game = (Get-Content -LiteralPath $note -TotalCount 1).Trim() }
 if (-not $Game) { $Game = (Read-Host 'The folder of your copy of the game').Trim('"', ' ') }
-if (Test-Path -LiteralPath $Game -PathType Container) { $Game = Join-Path $Game 'game_scarlett_master.exe' }
-if (-not (Test-Path -LiteralPath $Game -PathType Leaf)) { throw "No game at '$Game'. Give the folder that holds game_scarlett_master.exe." }
+if (Test-Path -LiteralPath $Game -PathType Container) {
+    # The executable is the one the title's manifest (MicrosoftGame.config) names.
+    $manifest = Join-Path $Game 'MicrosoftGame.config'
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "No MicrosoftGame.config in '$Game'. Give the game's folder." }
+    $named = [regex]::Match((Get-Content -LiteralPath $manifest -Raw), '<Executable\s[^>]*?Name\s*=\s*["'']([^"''/\\:]+\.exe)["'']', 'IgnoreCase')
+    if (-not $named.Success) { throw "MicrosoftGame.config in '$Game' names no executable." }
+    $Game = Join-Path $Game $named.Groups[1].Value
+}
+if (-not (Test-Path -LiteralPath $Game -PathType Leaf)) { throw "No game at '$Game'. Give the folder that holds MicrosoftGame.config and the executable it names." }
 Set-Content -LiteralPath $note -Value $Game -Encoding utf8
 
 # Always pull the latest replacement shaders from OG VODKA (skuza-oss/vodka), falling back

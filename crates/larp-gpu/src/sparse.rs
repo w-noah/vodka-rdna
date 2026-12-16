@@ -80,7 +80,7 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 const IDLE_US: u64 = 2_000_000;
 
 /// What a buffer is for, for the counts.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub(crate) enum Class {
     /// The positions' pool.
@@ -600,6 +600,121 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         }
+    }
+}
+
+/// A span a list holds, as [`Span::chunks`] gives it: the buffer's id, its first and last chunk.
+pub(crate) type SpanRef = (u64, u32, u32);
+
+/// `LARP_SPARSE_CHECK` (on unless `0` or `off`): before a submission's lists go to the card,
+/// [`check`] looks at every chunk of a reserved buffer they hold a span of. It only logs.
+pub(crate) fn check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SPARSE_CHECK")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        if on {
+            tracing::info!(
+                "sparse check (LARP_SPARSE_CHECK): every reserved chunk a submitted list holds is checked mapped \
+                 before the list goes to the card; logs only"
+            );
+        }
+        on
+    })
+}
+
+/// Lists and spans [`check`] has looked at, and the chunks it found wrong.
+static CHECK_LISTS: AtomicU64 = AtomicU64::new(0);
+static CHECK_SPANS: AtomicU64 = AtomicU64::new(0);
+static CHECK_BAD: AtomicU64 = AtomicU64::new(0);
+/// When [`check`] next says its counts ([`crate::host::now_us`]).
+static CHECK_REPORT_US: AtomicU64 = AtomicU64::new(0);
+
+/// Why a chunk a list holds is not fit to be read or written by the card.
+#[derive(Clone, Copy, Debug)]
+enum Unfit {
+    /// The buffer is not in the registry any more.
+    BufferGone,
+    /// The buffer ended: its chunks are being mapped to NULL.
+    BufferEnded,
+    /// The chunk has no memory: nothing maps it.
+    NoMemory,
+    /// The chunk has its memory, but its mapping has not been sent to a queue yet: the
+    /// submission's lists would reach a NULL mapping (writes dropped, reads undefined or zero).
+    NotSent,
+    /// The chunk is mapped but counts no user: it may be unmapped while the list runs.
+    NoUser,
+}
+
+/// Called after [`send`] for a submission, before its lists are executed: each of `lists` (the
+/// list's number and the spans it holds) should name only chunks whose mapping has been sent
+/// and that count a user. Anything else is logged with what it is (the first 32, then every
+/// 1,000th) and counted; nothing is changed.
+pub(crate) fn check(submission: u64, lists: &[(u64, Vec<SpanRef>)]) {
+    let mut bad: Vec<(u64, u64, u32, Unfit, Option<Class>, u32)> = Vec::new();
+    let mut spans = 0u64;
+    {
+        let r = registry();
+        for (list, held) in lists {
+            for &(id, first, last) in held {
+                spans += 1;
+                let Some(e) = r.buffers.get(&id) else {
+                    bad.push((*list, id, first, Unfit::BufferGone, None, 0));
+                    continue;
+                };
+                if e.dead {
+                    bad.push((*list, id, first, Unfit::BufferEnded, Some(e.class), 0));
+                    continue;
+                }
+                for c in first..=last {
+                    let why = match e.chunks.get(&c) {
+                        None => Some(Unfit::NoMemory),
+                        Some(k) if !k.mapped => Some(Unfit::NotSent),
+                        Some(k) if k.users == 0 => Some(Unfit::NoUser),
+                        Some(_) => None,
+                    };
+                    if let Some(why) = why {
+                        let users = e.chunks.get(&c).map_or(0, |k| k.users);
+                        bad.push((*list, id, c, why, Some(e.class), users));
+                    }
+                }
+            }
+        }
+    }
+    CHECK_LISTS.fetch_add(lists.len() as u64, Ordering::Relaxed);
+    CHECK_SPANS.fetch_add(spans, Ordering::Relaxed);
+    for (list, id, chunk, why, class, users) in bad {
+        let n = CHECK_BAD.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 32 || n.is_multiple_of(1000) {
+            tracing::error!(
+                submission,
+                list,
+                buffer = id,
+                chunk,
+                class = ?class,
+                users,
+                why = ?why,
+                found = n,
+                "sparse check: a submitted list holds a reserved chunk that is not fit for the card \
+                 (the first 32 are said, then every 1,000th)"
+            );
+        }
+    }
+    let now = crate::host::now_us();
+    let next = CHECK_REPORT_US.load(Ordering::Relaxed);
+    if now >= next
+        && CHECK_REPORT_US
+            .compare_exchange(next, now + 60_000_000, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        && next != 0
+    {
+        tracing::info!(
+            lists = CHECK_LISTS.load(Ordering::Relaxed),
+            spans = CHECK_SPANS.load(Ordering::Relaxed),
+            unfit = CHECK_BAD.load(Ordering::Relaxed),
+            "sparse check: submitted lists and the reserved spans they hold looked at since the start, and \
+             chunks found unfit"
+        );
     }
 }
 

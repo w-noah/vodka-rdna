@@ -1629,7 +1629,11 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+/// Microseconds spent placing host textures in heaps (`texheap::texture`).
+pub(crate) const HITCH_TEX_MAKE: usize = 10;
+/// Host textures placed in heaps this frame (a count, not microseconds).
+pub(crate) const HITCH_TEX_COUNT: usize = 11;
+static HITCH_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -1875,6 +1879,10 @@ fn create() -> windows::core::Result<Host> {
                 .and_then(|a| a.GetDesc1().ok())
                 .is_some_and(|d| larp_shader::emit::rdna4_device(d.DeviceId));
         larp_shader::emit::set_host_rdna4(rdna4);
+        // Under Wine (vkd3d-proton) the programs listed for AMD's Windows driver keep every
+        // lane going on past their kills (`LARP_KILLS_GO_ON`).
+        let wine = on_wine();
+        larp_shader::emit::set_host_wine(wine);
         if amd && let Some(d) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
             crate::pipeline::set_glass_safe_device(d.DeviceId);
         }
@@ -1882,6 +1890,7 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 rdna2,
                 rdna4,
+                wine,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
                 coherent_views = larp_shader::emit::coherent_views_enabled(),
@@ -10689,6 +10698,12 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
+        // `LARP_SPARSE_CHECK`: every reserved chunk these lists hold has its
+        // mapping sent by now and counts a user (logs only).
+        if crate::sparse::check_on() {
+            let held: Vec<(u64, Vec<crate::sparse::SpanRef>)> = runs.iter().map(|l| (l.id(), l.held_spans())).collect();
+            crate::sparse::check(this_submission, &held);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
@@ -11343,6 +11358,13 @@ impl Drop for HostList {
     }
 }
 
+#[inline(always)]
+fn set_dirty_bits(dirty: &std::sync::atomic::AtomicU16, bit: u16) {
+    if dirty.load(Ordering::Relaxed) & bit != bit {
+        dirty.fetch_or(bit, Ordering::Relaxed);
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -11565,9 +11587,7 @@ impl HostList {
 
     #[inline(always)]
     fn mark_dirty(&self, bit: u16) {
-        if self.dirty.load(Ordering::Relaxed) & bit == 0 {
-            self.dirty.fetch_or(bit, Ordering::Relaxed);
-        }
+        set_dirty_bits(&self.dirty, bit);
     }
 
     #[inline(always)]
@@ -11849,15 +11869,41 @@ impl HostList {
         &self,
         copy: &crate::resource::HostTexture,
     ) -> Option<Vec<([u32; 6], u32)>> {
-        let in_list: Vec<([u32; 6], u32)> = {
-            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.has_dirty(DIRTY_ENTRIES) {
+            return None;
+        }
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        resolve_layouts_for_read_copy(
+            copy.shape(),
             entries
                 .iter()
                 .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
-                .map(|(_, sub, stated)| (*sub, *stated))
-                .collect()
-        };
-        resolve_layouts_for_read_copy(copy.shape(), &in_list)
+                .map(|(_, sub, stated)| (*sub, *stated)),
+        )
+    }
+
+    /// Host layout of subresource 0 of `copy` established by this command
+    /// list's own entries, without allocating or requiring other subresources
+    /// to have been transitioned in-list.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn layout_for_first_subresource(
+        &self,
+        copy: &crate::resource::HostTexture,
+    ) -> Option<u32> {
+        if !self.has_dirty(DIRTY_ENTRIES) {
+            return None;
+        }
+        let shape = copy.shape();
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut layout = None;
+        for (held, sub, stated) in entries.iter() {
+            if std::ptr::eq(std::sync::Arc::as_ptr(held), copy)
+                && crate::barriers::subresource_in_range(shape, *sub, 0)
+            {
+                layout = Some(*stated);
+            }
+        }
+        layout
     }
 
     /// Notes that this list recorded a ray-tracing traversal read so cross-queue
@@ -13026,6 +13072,16 @@ impl HostList {
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
         self.deferred().held.push(thing);
+    }
+
+    /// The spans of reserved buffers the list holds ([`HostList::hold`]),
+    /// for `crate::sparse::check`.
+    pub(crate) fn held_spans(&self) -> Vec<crate::sparse::SpanRef> {
+        let mut out = Vec::new();
+        for thing in &self.deferred().held {
+            crate::rt::held_spans(thing.as_ref(), &mut out);
+        }
+        out
     }
 
     /// The title's occlusion queries on the list (`crate::query`).
@@ -14425,10 +14481,13 @@ impl Meter {
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
                     gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
                     thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
+                    thin_boosts = crate::list::thin_boosts(),
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
+                    tex_make_ms = format_args!("{:.1}", h_us[HITCH_TEX_MAKE] as f64 / 1e3),
+                    tex_made = h_us[HITCH_TEX_COUNT],
                     draws = frame_draws,
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
@@ -14907,7 +14966,8 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let shot = crate::capture::take_shot();
+        let read_now = shot.is_some() || crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
@@ -15006,7 +15066,7 @@ impl Host {
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            let capture = (shot.is_some() || crate::capture::wanted(frame))
                 .then(|| {
                     if drawn && !crate::capture::scene_only() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -15056,7 +15116,7 @@ impl Host {
                 retire(panel);
             }
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                crate::capture::save_read_back(frame, shot, &buffer, &footprint);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
@@ -17440,19 +17500,18 @@ mod mips_retire_batch_tests {
 /// callers never emit an enhanced barrier with a guessed `LayoutBefore`.
 fn resolve_layouts_for_read_copy(
     shape: [u32; 3],
-    in_list: &[([u32; 6], u32)],
+    in_list: impl IntoIterator<Item = ([u32; 6], u32)>,
 ) -> Option<Vec<([u32; 6], u32)>> {
-    if in_list.is_empty() {
-        return None;
-    }
     let [mips, slices, planes] = shape;
     let total = mips.checked_mul(slices)?.checked_mul(planes)? as usize;
     if total == 0 {
         return None;
     }
+    let mut saw_any = false;
     let mut all: Option<u32> = None;
     let mut each: Vec<Option<u32>> = Vec::new();
-    for &(sub, layout) in in_list {
+    for (sub, layout) in in_list {
+        saw_any = true;
         if sub[1] == 0 && sub[0] == u32::MAX {
             all = Some(layout);
             each.clear();
@@ -17482,7 +17541,15 @@ fn resolve_layouts_for_read_copy(
             }
         }
     }
+    if !saw_any {
+        return None;
+    }
     if !each.is_empty() {
+        if let Some(first) = each[0]
+            && each.iter().all(|&l| l == Some(first))
+        {
+            return Some(vec![(crate::barriers::WHOLE, first)]);
+        }
         let resolved: Option<Vec<_>> = each
             .into_iter()
             .enumerate()
@@ -17504,17 +17571,17 @@ mod read_copy_layout_tests {
         const LAYOUT_GENERIC_READ: u32 = 1;
 
         // No in-list transition: layout at execution time is unknown -> None.
-        assert_eq!(resolve_layouts_for_read_copy([1, 1, 1], &[]), None);
+        assert_eq!(resolve_layouts_for_read_copy([1, 1, 1], []), None);
 
         // Partial subresource transition without prior WHOLE -> None.
         assert_eq!(
-            resolve_layouts_for_read_copy([2, 1, 1], &[([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)]),
+            resolve_layouts_for_read_copy([2, 1, 1], [([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)]),
             None,
         );
 
         // WHOLE transition establishes exact layout.
         assert_eq!(
-            resolve_layouts_for_read_copy([2, 1, 1], &[(WHOLE, LAYOUT_SHADER_RESOURCE)]),
+            resolve_layouts_for_read_copy([2, 1, 1], [(WHOLE, LAYOUT_SHADER_RESOURCE)]),
             Some(vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]),
         );
 
@@ -17523,7 +17590,7 @@ mod read_copy_layout_tests {
         assert_eq!(
             resolve_layouts_for_read_copy(
                 [2, 2, 1],
-                &[(WHOLE, LAYOUT_SHADER_RESOURCE), (range, LAYOUT_GENERIC_READ)],
+                [(WHOLE, LAYOUT_SHADER_RESOURCE), (range, LAYOUT_GENERIC_READ)],
             ),
             Some(vec![
                 ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
@@ -17533,11 +17600,11 @@ mod read_copy_layout_tests {
             ]),
         );
 
-        // Every subresource transitioned individually yields exact layouts.
+        // Every subresource transitioned individually to different layouts yields per-subresource entries.
         assert_eq!(
             resolve_layouts_for_read_copy(
                 [2, 1, 1],
-                &[
+                [
                     ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
                     ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
                 ],
@@ -17547,5 +17614,25 @@ mod read_copy_layout_tests {
                 ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
             ]),
         );
+
+        // Every subresource transitioned individually to the same layout collapses to WHOLE.
+        assert_eq!(
+            resolve_layouts_for_read_copy(
+                [2, 1, 1],
+                [
+                    ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                    ([1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ],
+            ),
+            Some(vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]),
+        );
+    }
+
+    #[test]
+    fn mark_dirty_sets_all_bits_in_multi_bit_mask() {
+        let dirty = std::sync::atomic::AtomicU16::new(DIRTY_NAMED);
+        set_dirty_bits(&dirty, DIRTY_NAMED | DIRTY_ENTRIES);
+        assert_ne!(dirty.load(Ordering::Relaxed) & DIRTY_ENTRIES, 0);
+        assert_eq!(dirty.load(Ordering::Relaxed), DIRTY_NAMED | DIRTY_ENTRIES);
     }
 }

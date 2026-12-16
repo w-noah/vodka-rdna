@@ -132,7 +132,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
-pub use lower::{host_is_rdna2, host_is_rdna4, set_host_rdna2, set_host_rdna4};
+pub use lower::{
+    host_is_rdna2, host_is_rdna4, host_is_wine, set_host_rdna2, set_host_rdna4, set_host_wine,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -190,6 +192,50 @@ pub fn loop_report() -> bool {
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics") && std::env::var_os("LARP_LOOP_REPORT").is_some_and(|v| v != "0")
     })
+}
+
+/// Whether this process runs under Wine (ntdll exports `wine_get_version`), as `larp-gpu`'s
+/// `host::on_wine` tells: the default of translator switches measured on Windows only.
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):
+/// `1` turns it on, `0` off, anything else (or unset) leaves the default.
+fn windows_switch(name: &str) -> bool {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !on_wine(),
+    }
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
+/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
+/// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
+/// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
+/// Exact: no instruction moves. On by default on Windows, off under Wine (never measured
+/// under vkd3d-proton); `0` / `1` override. Part of the translation: the shader cache keys
+/// on it ([`crate::SWITCHES`], and its effective value on this host).
+/// Ported from upstream larpcity/larp ca64b8f7 (cool_fox 1e316adbe).
+pub fn join_edges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
 }
 
 /// Use the host's float multiply for the legacy multiply family.
@@ -676,6 +722,11 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
 /// (`amdxc64.dll`) unless killed lanes exit immediately (`without_live_quads`):
 /// `larp` #353, `larp-amd` #119, #476, #479, #493, #526, and RX 9070 XT reports on
 /// `vodka-rdna` v1.3.0–v1.3.2 (`b37565055f2f7d3b` in list 28).
+///
+/// Left out only on that driver ([`amd_unsafe_left_out`]). Under Wine (vkd3d-proton on RADV)
+/// the glass (`b37565055f2f7d3b`) with its killed lanes leaving at the kill sparkles, and whole
+/// frames go black while it does (RX 9070 XT, Mesa RADV, v1.3.3 and v1.4.0); with every lane
+/// going on it draws right, as up to v1.2.3, and no device is removed.
 const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
@@ -684,12 +735,39 @@ const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
     0xc10e_7d95_d826_6d2a,
 ];
 
+/// Whether `LARP_KILLS_GO_ON` unset leaves [`AMD_UNSAFE_KILLS_GO_ON`] out: on AMD's Windows
+/// driver, whose device removals the list is for, and not under Wine ([`lower::host_is_wine`]).
+fn amd_unsafe_left_out() -> bool {
+    !lower::host_is_wine()
+}
+
+/// What unset takes ([`KillsGoOn::ByHost`]): every program where `default` holds, but those of
+/// [`AMD_UNSAFE_KILLS_GO_ON`] where `left_out` says so ([`amd_unsafe_left_out`]).
+fn by_host_takes(default: bool, left_out: bool, hash: u64) -> bool {
+    default && !(left_out && AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_ok())
+}
+
+/// The cache key of [`KillsGoOn::ByHost`]: `all` where it takes every program, and the programs
+/// it leaves out after it where it leaves [`AMD_UNSAFE_KILLS_GO_ON`] out, so translations made
+/// with and without that list never share a key.
+fn by_host_key(default: bool, left_out: bool) -> Option<String> {
+    if !default {
+        return None;
+    }
+    if !left_out {
+        return Some("all".to_owned());
+    }
+    let but: Vec<String> = AMD_UNSAFE_KILLS_GO_ON.iter().map(|h| format!("{h:016x}")).collect();
+    let but = but.join(",");
+    Some(format!("all-but:{but}"))
+}
+
 impl KillsGoOn {
     /// Whether the pixel program `hash` has every lane go on past its kills, where `default`
     /// is what unset says ([`kills_go_on_default`]).
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
-            KillsGoOn::ByHost => default && AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_err(),
+            KillsGoOn::ByHost => by_host_takes(default, amd_unsafe_left_out(), hash),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
             KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
@@ -699,7 +777,7 @@ impl KillsGoOn {
     /// What the translation cache keys: nothing when no program is taken.
     fn key(&self, default: bool) -> Option<String> {
         match self {
-            KillsGoOn::ByHost => default.then(|| "all".to_owned()),
+            KillsGoOn::ByHost => by_host_key(default, amd_unsafe_left_out()),
             KillsGoOn::None => None,
             KillsGoOn::All => Some("all".to_owned()),
             KillsGoOn::Named(named) => {
@@ -1713,14 +1791,41 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod kills_go_on_tests {
-    use super::{KillsGoOn, kills_go_on_default_for, kills_go_on_key_of, kills_go_on_takes, rdna2_device, read_kills_go_on};
+    use super::{
+        AMD_UNSAFE_KILLS_GO_ON, KillsGoOn, by_host_key, by_host_takes, kills_go_on_default_for,
+        kills_go_on_key_of, kills_go_on_takes, rdna2_device, read_kills_go_on,
+    };
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
 
-    /// `LARP_KILLS_GO_ON` unset takes every program on an AMD host (but an RX 6000 one), and
-    /// the cache keys `all` there. `0` and its other words take none and are in no key, so a
-    /// run with them is translated as before the form. A list takes the programs it names.
+    /// Unset, the programs listed for AMD's Windows driver are left out there and taken under
+    /// Wine (the glass sparkled on RADV without them), and the two keys differ, so a cache made
+    /// on one is not read on the other.
+    #[test]
+    fn amd_unsafe_programs_are_left_out_on_windows_only() {
+        const SAFE: u64 = 0x1111_2222_3333_4444;
+        const GLASS: u64 = 0xb375_6505_5f2f_7d3b;
+        assert!(AMD_UNSAFE_KILLS_GO_ON.is_sorted(), "binary_search needs the list sorted");
+        for &h in &AMD_UNSAFE_KILLS_GO_ON {
+            assert!(!by_host_takes(true, true, h), "{h:016x}");
+            assert!(by_host_takes(true, false, h), "{h:016x}");
+            assert!(!by_host_takes(false, false, h) && !by_host_takes(false, true, h), "{h:016x}");
+        }
+        assert!(AMD_UNSAFE_KILLS_GO_ON.contains(&GLASS));
+        assert!(by_host_takes(true, true, SAFE) && by_host_takes(true, false, SAFE));
+        assert_eq!(by_host_key(true, false).as_deref(), Some("all"));
+        let windows = by_host_key(true, true).expect("a key where programs are taken");
+        assert_ne!(windows, "all");
+        assert!(windows.contains("b37565055f2f7d3b"), "{windows}");
+        assert_eq!(by_host_key(false, true), None);
+        assert_eq!(by_host_key(false, false), None);
+    }
+
+    /// `LARP_KILLS_GO_ON` unset takes every program on an AMD host (but an RX 6000 one), but
+    /// the AMD-unsafe ones on Windows, and the cache keys `all-but:` them there. `0` and its
+    /// other words take none and are in no key, so a run with them is translated as before the
+    /// form. A list takes the programs it names.
     #[test]
     fn kills_go_on_is_an_amd_hosts_default_and_zero_turns_it_off() {
         const SAFE: u64 = 0x1111_2222_3333_4444;
@@ -1732,7 +1837,7 @@ mod kills_go_on_tests {
             for &unsafe_hash in &super::AMD_UNSAFE_KILLS_GO_ON {
                 assert!(!kills_go_on_takes(&asked, true, true, unsafe_hash), "{unset:?} {unsafe_hash:016x}");
             }
-            assert_eq!(asked.key(true).as_deref(), Some("all"), "{unset:?}");
+            assert!(asked.key(true).is_some_and(|k| k.starts_with("all-but:")), "{unset:?}");
         }
         for off in ["0", "off", " NONE ", "false", "no"] {
             let (asked, unread) = read_kills_go_on(Some(off));
@@ -1767,7 +1872,7 @@ mod kills_go_on_tests {
         for value in [None, Some("all"), Some("0"), Some("c10e7d95d8266d2a"), Some("of")] {
             assert_eq!(key(false, value, true), None, "{value:?}");
         }
-        assert_eq!(key(true, None, true).as_deref(), Some("all"));
+        assert!(key(true, None, true).is_some_and(|k| k.starts_with("all-but:")));
         assert_eq!(key(true, Some("all"), true).as_deref(), Some("all"));
         assert_eq!(key(true, Some("0"), true), None);
         let list = key(true, Some("c10e7d95d8266d2a,0x43FC2AF1F70920F1"), true);

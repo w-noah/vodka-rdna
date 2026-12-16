@@ -289,12 +289,14 @@ fn side_with(
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ if !keep_srv => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ
+            if !(layout == LAYOUT_SHADER_RESOURCE && keep_srv) =>
+        {
+            let out_layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
-                (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
+                (out_layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
             } else {
-                (layout, access, sync)
+                (out_layout, access, sync)
             }
         }
         _ => (layout, access, sync),
@@ -530,6 +532,14 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
 }
 
+/// Whether `(last, depth)` is a depth texture in `UNORDERED_ACCESS`, which the
+/// layer maps to `LAYOUT_COMMON` (already holding `ACCESS_COPY_SOURCE`).
+#[cfg(any(feature = "diagnostics", test))]
+#[inline]
+fn depth_uav_already_copy_source(last: u32, depth: bool) -> bool {
+    last == 0x8 && depth
+}
+
 /// Like [`read_first`], also bracketing subresource 0 from its exact in-list
 /// layout when `LARP_KEEP_SRV_LAYOUT=1` keeps it in a non-copy-source read
 /// layout.
@@ -548,13 +558,10 @@ pub(crate) fn read_first_in_list(
     if let Some(pair) = read_first(&texture.texture, last, depth) {
         return Some(Some(pair));
     }
-    if !keep_srv_layout() || texture.rest().is_some() {
+    if depth_uav_already_copy_source(last, depth) || !keep_srv_layout() || texture.rest().is_some() {
         return Some(None);
     }
-    let layouts = list.layouts_for_read_copy(texture)?;
-    let layout = layouts
-        .into_iter()
-        .find_map(|(sub, layout)| (sub == WHOLE || sub == [0, 0, 0, 0, 0, 0]).then_some(layout))?;
+    let layout = list.layout_for_first_subresource(texture)?;
     if holds(layout, ACCESS_COPY_SOURCE) {
         return Some(None);
     }
@@ -2486,8 +2493,12 @@ mod tests {
             assert_eq!(sync, SYNC_ALL);
         }
         assert_eq!(
-            side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false, false),
             (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE)
+        );
+        assert_eq!(
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false, true),
+            (LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE)
         );
         assert_eq!(side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false), (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE));
     }
@@ -2507,11 +2518,11 @@ mod tests {
         );
         assert_eq!(
             side_with(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
-            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY),
         );
         assert_eq!(
             side_with(LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
-            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY),
         );
         // Default layout_holds for layout 21 (DIRECT_QUEUE_SHADER_RESOURCE) never includes COPY_SOURCE.
         #[cfg(feature = "diagnostics")]
@@ -2580,6 +2591,11 @@ mod copy_source_layout_tests {
         let copy_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 0).unwrap();
         assert_eq!(copy_layout, LAYOUT_COPY_SOURCE);
         assert!(holds(copy_layout, ACCESS_COPY_SOURCE));
+
+        // Depth UNORDERED_ACCESS resolves to LAYOUT_COMMON which already holds COPY_SOURCE.
+        assert!(depth_uav_already_copy_source(0x8, true));
+        assert!(!depth_uav_already_copy_source(0x8, false));
+        assert!(!depth_uav_already_copy_source(0x40, true));
 
         // Out-of-bounds subresource returns None
         assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);

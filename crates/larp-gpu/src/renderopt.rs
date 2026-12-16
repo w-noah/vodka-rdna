@@ -44,7 +44,13 @@ pub(crate) enum MadeSlot<'a> {
 impl Made {
     pub(crate) fn new(count: usize) -> Self {
         static ENABLED: OnceLock<bool> = OnceLock::new();
-        if *ENABLED.get_or_init(|| enabled("LARP_VIEW_STRIPES")) {
+        // On by default: with one lock over every slot, the heap pass's
+        // helpers (`crate::heappass`) would make their slots one at a time,
+        // and a title's view write waits behind the whole pass.
+        // `LARP_VIEW_STRIPES=0` keeps the one lock.
+        if *ENABLED.get_or_init(|| {
+            !std::env::var("LARP_VIEW_STRIPES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+        }) {
             Self::Striped(Box::new(Striped {
                 locks: std::array::from_fn(|_| Stripe(Mutex::new(()))),
                 keys: (0..count).map(|_| AtomicU64::new(0)).collect(),

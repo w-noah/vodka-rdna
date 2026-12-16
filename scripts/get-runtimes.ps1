@@ -6,7 +6,7 @@ Directory containing vodka.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
 Runtimes to install. Defaults to Shaders, D3D12, DLSS, Streamline, MFG, FSR, and SDL3.
 Shaders pulls the latest replacement shaders from OG VODKA's latest release on GitHub
-(skuza-oss/vodka, with git.gtahub.st fallback), verifying vodka-win64.zip against SHA256SUMS.txt.
+(skuza-oss/vodka), verifying vodka-win64.zip against SHA256SUMS.txt.
 Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
@@ -196,8 +196,7 @@ function Save-UpstreamFile {
 
 function Get-LatestOgVodkaRelease {
     $endpoints = @(
-        @{ Name = 'GitHub'; Url = 'https://api.github.com/repos/skuza-oss/vodka/releases/latest' },
-        @{ Name = 'git.gtahub.st'; Url = 'https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest' }
+        @{ Name = 'GitHub'; Url = 'https://api.github.com/repos/skuza-oss/vodka/releases/latest' }
     )
     $headers = @{ 'User-Agent' = 'VODKA-Launcher/latest'; 'Accept' = 'application/vnd.github+json' }
     $errors = @()
@@ -223,7 +222,7 @@ function Sync-LatestOgVodkaShaders {
     if (-not $zipAsset -or -not $sumAsset) {
         throw "OG VODKA $tag release is missing vodka-win64.zip or SHA256SUMS.txt."
     }
-    $trustedHosts = @('github.com', 'api.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com', 'codeload.github.com', 'git.gtahub.st')
+    $trustedHosts = @('github.com', 'api.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com', 'codeload.github.com')
     foreach ($u in @($zipAsset.browser_download_url, $sumAsset.browser_download_url)) {
         $parsed = [Uri]$u
         if ($parsed.Scheme -ne 'https' -or $trustedHosts -notcontains $parsed.Host.ToLowerInvariant()) {

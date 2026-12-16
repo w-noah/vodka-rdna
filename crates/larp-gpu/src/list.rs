@@ -238,7 +238,12 @@ pub(crate) fn with_recording<R>(
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
 ) -> Option<R> {
     // A title list written down (its table is not one of the two below): the list of ours.
-    let this = if this.is_null() { this } else { thin::for_external(this) };
+    let this = if this.is_null() {
+        this
+    } else {
+        let _z = larp_tracy::zone!("with_recording: wait for the list's translation");
+        thin::for_external(this)
+    };
     if this.is_null() {
         return None;
     }
@@ -253,7 +258,10 @@ pub(crate) fn with_recording<R>(
     let host = list.host.as_ref()?;
     host.note_gpu_work();
     host.bump_indirect_epoch();
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = {
+        let _z = larp_tracy::zone!("with_recording: state lock");
+        list.state.lock().unwrap_or_else(|e| e.into_inner())
+    };
     Some(f(host, &mut state))
 }
 
@@ -2946,6 +2954,9 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+pub use thin::translators_awaited;
+/// Demand boosts granted to translators since start (hitch reports).
+pub(crate) use thin::boosts as thin_boosts;
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).

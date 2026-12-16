@@ -1152,3 +1152,9 @@ mod tests {
         assert!(!dlssg_result_ok(1));
     }
 }
+
+/// Streamline's interposer is in its folder (DLSS frame generation can be
+/// set up); checked without loading it.
+pub(crate) fn files_present() -> bool {
+    folder().is_some_and(|dir| dir.join("sl.interposer.dll").is_file())
+}

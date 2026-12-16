@@ -327,16 +327,16 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "MoveDown", aliases: &[], label: "Back / Brake (LS Down)", about: "Move backward on foot, brake/reverse in vehicles when KeyboardDriving=1.", default_text: "S" },
     ControlMeta { key: "MoveLeft", aliases: &[], label: "Strafe / Steer Left", about: "Left stick left.", default_text: "A" },
     ControlMeta { key: "MoveRight", aliases: &[], label: "Strafe / Steer Right", about: "Left stick right.", default_text: "D" },
-    ControlMeta { key: "Sprint", aliases: &[], label: "Auto-Sprint (Optional)", about: "Optional dedicated sprint key while moving (uses SprintMode: tap/holda/click/hold). Default none since A = Shift sprints on GTA V (Classic).", default_text: "none" },
+    ControlMeta { key: "Sprint", aliases: &[], label: "Auto-Sprint (Optional)", about: "Optional dedicated sprint key while moving (uses SprintMode: tap/holda/click/hold). Default none since A = Shift sprints on Classic.", default_text: "none" },
     ControlMeta { key: "RT", aliases: &[], label: "Shoot / Right Trigger", about: "Right trigger (shoot on foot, throttle up in aircraft).", default_text: "Mouse1" },
     ControlMeta { key: "LT", aliases: &[], label: "Aim / Left Trigger", about: "Left trigger (aim on foot, throttle down in aircraft).", default_text: "Mouse2" },
-    ControlMeta { key: "A", aliases: &[], label: "Sprint / Confirm (A)", about: "Xbox A button: sprint/run on GTA V (Classic), confirm in menus (Shift + Enter by default).", default_text: "Shift, Enter" },
-    ControlMeta { key: "B", aliases: &[], label: "Reload / Cancel (B)", about: "Xbox B button: reload on GTA V (Classic), cancel/back in menus (R + Backspace by default).", default_text: "R, Backspace" },
-    ControlMeta { key: "X", aliases: &[], label: "Jump / Melee (X)", about: "Xbox X button: jump/climb on GTA V (Classic), boat jump, Auto Drive, drive-by weapon switch (Space + X by default).", default_text: "Space, X" },
+    ControlMeta { key: "A", aliases: &[], label: "Sprint / Confirm (A)", about: "Xbox A button: sprint/run on Classic, confirm in menus (Shift + Enter by default).", default_text: "Shift, Enter" },
+    ControlMeta { key: "B", aliases: &[], label: "Reload / Cancel (B)", about: "Xbox B button: reload on Classic, cancel/back in menus (R + Backspace by default).", default_text: "R, Backspace" },
+    ControlMeta { key: "X", aliases: &[], label: "Jump / Melee (X)", about: "Xbox X button: jump/climb on Classic, boat jump, Auto Drive, drive-by weapon switch (Space + X by default).", default_text: "Space, X" },
     ControlMeta { key: "Y", aliases: &[], label: "Enter / Exit Vehicle (Y)", about: "Xbox Y button.", default_text: "F" },
     ControlMeta { key: "LB", aliases: &[], label: "Weapon Wheel / Loadout (LB)", about: "Xbox Left Bumper.", default_text: "Tab" },
     ControlMeta { key: "RB", aliases: &[], label: "Cover / Car Fire (RB)", about: "Xbox Right Bumper.", default_text: "Q, Mouse5" },
-    ControlMeta { key: "LS", aliases: &[], label: "Crouch / Horn (LS)", about: "Xbox Left Stick click (crouch on foot on GTA V / Classic, horn in vehicles, gear in aircraft; default Ctrl).", default_text: "Ctrl" },
+    ControlMeta { key: "LS", aliases: &[], label: "Crouch / Horn (LS)", about: "Xbox Left Stick click (crouch on foot on Classic, horn in vehicles, gear in aircraft; default Ctrl).", default_text: "Ctrl" },
     ControlMeta { key: "RS", aliases: &[], label: "Look Behind (RS)", about: "Xbox Right Stick click.", default_text: "C, Mouse3" },
     ControlMeta { key: "Focus", aliases: &[], label: "Focus / Special (LS+RS)", about: "1-button LS + RS press simultaneously.", default_text: "CapsLock, Mouse4" },
     ControlMeta { key: "Menu", aliases: &[], label: "Pause / Menu (Start)", about: "Open pause menu.", default_text: "Esc" },
@@ -362,7 +362,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
 
 const DEFAULT_BINDINGS_INI: &str = "\
 # Edit while the game is closed, or live via F10 -> Controls.
-# Default: GTA V style (Classic controller scheme: A = Sprint, X = Jump, LS = Crouch, B = Reload).
+# Default: Classic style (Classic controller scheme: A = Sprint, X = Jump, LS = Crouch, B = Reload).
 # Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
 Sensitivity = 0.135
 NativeAim = 1
@@ -412,12 +412,12 @@ LookLeft = J
 LookRight = L
 ";
 
-/// GTA VI Standard preset matching GTA VI's in-game Default controller scheme
+/// Standard preset matching the game's in-game Default controller scheme
 /// (LS = Sprint, A = Jump, B = Crouch, X = Reload).
 #[cfg(test)]
 const STANDARD_BINDINGS_INI: &str = "\
 # Edit while the game is closed, or live via F10 -> Controls.
-# Matches GTA VI's Default (Standard) in-game controller scheme.
+# Matches the game's Default (Standard) in-game controller scheme.
 # Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
 Sensitivity = 0.135
 NativeAim = 1
@@ -1267,7 +1267,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
 }
 
 /// Switches only the on-foot layout keys (`A`, `B`, `X`, `LS`, `View`, `Sprint`,
-/// `SprintMode`) to match either GTA VI's Default (Standard) or Classic scheme,
+/// `SprintMode`) to match either the game's Default (Standard) or Classic scheme,
 /// preserving sensitivity, toggles, and all other custom bindings.
 fn apply_layout_preset_to_text(raw: &str, classic: bool) -> String {
     let pairs: &[(&str, &str)] = if classic {
@@ -1450,7 +1450,7 @@ fn eval_pad(
     mouse_stick: [f32; 2],
 ) -> PadState {
     let in_world = ui == UiMode::None;
-    // Holding D-Pad Down opens GTA VI's Quick Navigation / Camera overlay
+    // Holding D-Pad Down opens the game's Quick Navigation / Camera overlay
     // (`CINEMATIC [Esc]`, `MARKERS [Tab][Q]`, `CAMERA 1/2/3 [Space]`); yield
     // Space handbrake and aircraft yaw/shoot overrides so overlay buttons work
     // natively in cars and aircraft while keeping W/S/A/D driving intact.
@@ -1795,10 +1795,10 @@ const SPRINT_TAP_OFF: Duration = Duration::from_millis(90);
 /// How the optional dedicated `Sprint` key behaves while moving (`SprintMode` in bindings.ini).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SprintMode {
-    /// A tapped over and over while moving (GTA Standard layout full sprint).
+    /// A tapped over and over while moving (Standard layout full sprint).
     #[default]
     TapA,
-    /// A held while moving (GTA Standard layout jog / Hold-to-Sprint).
+    /// A held while moving (Standard layout jog / Hold-to-Sprint).
     HoldA,
     /// Left stick clicked once as the player starts moving (Standard FPS preset; crouches on default layout).
     Click,
@@ -2182,7 +2182,7 @@ mod tests {
         assert_eq!(keys_of(C::B), vec![b'R', 8], "B prompts show R first, then Backspace");
         assert_eq!(keys_of(C::X), vec![32, b'X']);
         assert_eq!(keys_of(C::Y), vec![b'F']);
-        assert_eq!(keys_of(C::LeftStick), vec![17], "LS prompts show Ctrl for GTA V crouch");
+        assert_eq!(keys_of(C::LeftStick), vec![17], "LS prompts show Ctrl for the Classic crouch");
         assert_eq!(keys_of(C::View), vec![b'V', b'M'], "View prompts include both V and M");
         assert_eq!(keys_of(C::RightTrigger), vec![1]);
         assert_eq!(keys_of(C::LeftTrigger), vec![2]);
@@ -2190,7 +2190,7 @@ mod tests {
         assert_eq!(keys_of(C::Right), vec![b'E', 39]);
         assert!(keys_of(C::RightStickUp).is_empty());
 
-        // GTA VI Standard preset also parses cleanly with Standard mappings + View = V, M.
+        // Standard preset also parses cleanly with Standard mappings + View = V, M.
         let standard = parse(STANDARD_BINDINGS_INI).expect("standard preset parses");
         let standard_bound = bound_keys_of(&standard);
         let standard_of = |c: C| standard_bound.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).unwrap_or_default();
@@ -2338,7 +2338,7 @@ mod tests {
         assert_eq!(aim_x.left_trigger, 1.0);
         assert_eq!(aim_x.buttons & X, 0, "X must not send Xbox X while aiming on foot");
 
-        // Aiming on foot (Mouse2 + Space): Space still sends Xbox X (combat roll / jump on GTA V default).
+        // Aiming on foot (Mouse2 + Space): Space still sends Xbox X (combat roll / jump on the Classic default).
         let aim_space = eval_pad(
             &b,
             |vk| vk == 2 || vk == 0x20,
@@ -2436,7 +2436,7 @@ mod tests {
         );
         assert_eq!(car_hb.buttons & A, A);
 
-        // Boat driver: Space sends X (jump on GTA V / Classic scheme).
+        // Boat driver: Space sends X (jump on Classic scheme).
         let boat_jump = eval_pad(
             &b,
             |vk| vk == 0x20,

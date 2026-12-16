@@ -940,6 +940,28 @@ impl Hub {
     }
 }
 
+/// Tracy build only: a line on the profiler's timeline at each change of the
+/// pad the title reads (fire = right trigger, aim = left trigger, the
+/// buttons), so a hitch can be matched to the press that came before it.
+fn mark_input(pad: &PadState) {
+    static LAST: Mutex<(u32, bool, bool)> = Mutex::new((0, false, false));
+    let now = (pad.buttons, pad.right_trigger > 0.5, pad.left_trigger > 0.5);
+    let mut last = lock(&LAST);
+    if *last == now {
+        return;
+    }
+    if now.1 != last.1 {
+        larp_tracy::message!("input: fire {}", if now.1 { "down" } else { "up" });
+    }
+    if now.2 != last.2 {
+        larp_tracy::message!("input: aim {}", if now.2 { "down" } else { "up" });
+    }
+    if now.0 != last.0 {
+        larp_tracy::message!("input: buttons {:#06x} -> {:#06x}", last.0, now.0);
+    }
+    *last = now;
+}
+
 impl State {
     /// A poll's state for the two devices: `pad` the host's pads joined,
     /// `keys` the keyboard's.
@@ -958,7 +980,11 @@ impl State {
         if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
+        let joined = with_keys(pad, &typed);
+        if larp_tracy::ON {
+            mark_input(&joined);
+        }
+        self.update(devices, PAD, Some(Value::Pad(joined)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }

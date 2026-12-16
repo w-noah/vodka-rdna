@@ -1,8 +1,25 @@
 # Changelog
 
-## 1.4.1-pre.2-ds.1 — 上游 v1.4.1-pre.2 并入：RDNA 2/3 着色器与上采样、FSR 帧生成、硬件预设、Mods、诊断模式 + DualSense Parity 1.3
+> 本 fork 版 **1.4.1-pre.4-ds.1**：上游 v1.4.1-pre.3 / pre.4 全量并入，DualSense Parity 保持 parity 1.3（SDL 独占手柄、扳机/灯条/扬声器/PadHaptics、R2 notch、自适应限速、PS5 震动曲线、引擎触觉、触摸板地图手势）不变。
 
-DualSense 补丁与上一版一致，上游新增：
+## 1.4.1-pre.4 — Weapon-draw stutter fix in gunfights and an indirect mesh guard
+
+- **No more stutter when drawing a weapon in gunfights**: a burst of buffer views written at once (drawing a weapon, the start of a firefight) used to be remade one at a time under the heap pass's lock, stalling the frame. When a pass has 64 or more views to remake, helper threads (half the CPU cores, 2–6) now remake them alongside the pass's own thread. `LARP_HEAP_PASS_HELPERS=0` turns this off; a number sets the thread count. Striped view locks are now on by default (`LARP_VIEW_STRIPES=0` restores the single lock), and the change log between passes holds 32,768 entries, so a large burst no longer falls back to scanning every slot.
+- **Indirect mesh guard** (`LARP_GUARD_MESH_INDIRECT=1`, off by default): indirect mesh draws go through the GPU argument clamp first — a record over 65,535 groups runs empty, y and z are cut to 1, and the list's budget bounds the rest. For diagnosing RX 7900 XT hangs inside indirect mesh draws. Check the log for `indirect mesh guard recorded`.
+
+## 1.4.1-pre.3 — Green intro-frame fix, XeSS FG on Auto for AMD, FSR FG pause at speed, and demand-boosted translators
+
+- **Green frame after skipped intro movies**: before a Bink movie is skipped, its first frame is now decoded into the buffer, so the game no longer draws one all-zero (green) frame. Motion-blur scaling under frame generation now uses the requested multiplier, so entering the game no longer re-applies settings.
+- **Frame generation while driving**:
+  - **Auto picks XeSS on AMD**: with Frame generator on Auto, Intel XeSS frame generation is chosen when Streamline's files are absent and `libxess_fg.dll` + `libxell.dll` are in `xess\`. AMD hardware presets and One-Click Best Settings now use Auto. FSR 3.1 frame generation smears a driven vehicle's shadow and rear bumper into a trail; XeSS's does not.
+  - **FSR pauses at speed** (`LARP_FG_PAUSE_SPEED=N`, default 10 ≈ 36 km/h; `0` turns it off): above that camera speed FSR frame generation shows only the game's own frames, and resumes once the speed stays under 70% of it for 30 frames.
+  - **`LARP_FSR_FG_DEBUG=1`** draws FSR's debug view (motion vectors, optical flow, disocclusion) in place of generated frames.
+- **Fewer hitches while the game waits on list translation**:
+  - **Demand translator priority** (`LARP_THIN_PRIORITY=demand`, the new default): translator threads run at normal priority and are raised only while a game thread waits on them. `LARP_THIN_PRIORITY=above` restores the old always-above-normal behaviour; `LARP_THIN_BOOST=highest` raises one level higher.
+  - **Decompression yields to translators** (`LARP_DSTORAGE_YIELD_MS=N`, off by default, 20 at most).
+- **Sparse residency check** (`LARP_SPARSE_CHECK`, on by default): before each submit, logs a `sparse check:` error if a ray-tracing buffer block in use is not mapped, to diagnose RX 9070 XT hangs. Diagnostic only.
+
+## 1.4.1-pre.2 — RDNA 2/3 shader & upscaler fixes, FSR FG HUD-less ring, hardware presets, Mods/Script Hooks, OG shader sync, and Diagnostic Mode
 
 - **GPU, Shader & Upscaler Fixes**:
   - **RDNA 2 non-uniform descriptor index fix & cache key**: adds `LARP_HEAP_NONUNIFORM` (default-on for `0x3e28ebd6128bd351` on RDNA 2) and includes RDNA 2 and effective `LARP_KILLS_GO_ON` policy in shader-cache and pipeline-manifest keys.
@@ -20,7 +37,7 @@ DualSense 补丁与上一版一致，上游新增：
   - **Automatic OG VODKA shader sync**: launcher and `play.ps1` / `get-runtimes.ps1` sync the latest replacement shaders from `skuza-oss/vodka` with SHA-256 verification and offline local fallback.
   - **Diagnostic Mode & Crash Minidumps**: adds launcher Diagnostic Mode (`LARP_DIAGNOSTIC`, `LARP_CRASH_LOG`, `LARP_CRASH_DUMP_DIR`), enables `TRACE` logging in release builds when requested, writes backtraces, loaded module lists, and Windows minidumps (`MiniDumpWriteDump`), and marks diagnostic env vars as runtime-only in the pipeline manifest.
   - **PC Setup & Pipeline defaults**: adds Windows Defender exclusion check/apply and cache drive storage-tier detection (NVMe / SATA / HDD); enables `lazy_pipelines` by default and adds configurable `pipeline_workers`.
-  - **Controls default & presets**: defaults keyboard bindings to GTA V Default / Classic with one-click switching to GTA VI Standard, adds fallback save paths for `bindings.ini`, and updates Chinese/English F10 menu and launcher translations.
+  - **Controls default & presets**: defaults keyboard bindings to Classic with one-click switching to Standard, adds fallback save paths for `bindings.ini`, and updates Chinese/English F10 menu and launcher translations.
 
 另外本 fork：装包后（含启动器内更新）不再清着色器/管线缓存，也不再排队重编，第一次 Play 不必先做一遍 Prepare Shaders。
 
@@ -37,7 +54,7 @@ DualSense 补丁与上一版一致，上游新增：
   - Tighten owned-copy slab slack (`ownedslab`) to 16 MiB on `<10 GiB` cards and stop growing new 16 MiB slab heaps while `used >= target()`.
   - Track idle age on `Kind::CardTilesFixed` as well as `Kind::Card` heaps and trim empty card heaps after 1 s whenever VRAM exceeds the OS budget.
 - **Controls, Launcher & Performance (merged since v1.4.0)**:
-  - Default GTA VI controller bindings + Standard/Classic presets (#81, #68).
+  - Default controller bindings + Standard/Classic presets (#81, #68).
   - Launcher Custom Environment Variables UI and diagnostic presets (#82).
   - Auto-enabled `GPU_UPLOAD` direct fed heap, task-graph join wakeup, adaptive wait polling (#79), and DirectStorage adaptive staging / sharded texevent pool (#80).
 
@@ -401,7 +418,7 @@ Drop-in update over `v0.4.13` with **zero shader-cache or PSO-cache invalidation
 
 ## 0.4.10 — Update Mirror
 
-- **Updates keep working when GitHub is down:** the launcher checks GitHub first and falls back to the mirror at [git.gtahub.st/skuza/vodka](https://git.gtahub.st/skuza/vodka) when GitHub cannot be reached or the download fails. Each download is still checked against the `SHA256SUMS.txt` of the release it came from.
+- **Updates keep working when GitHub is down:** the launcher checks GitHub first and falls back to a mirror when GitHub cannot be reached or the download fails (the mirror has since been removed from vodka-rdna). Each download is still checked against the `SHA256SUMS.txt` of the release it came from.
 
 ## 0.4.9 — Foliage Vertex Explosion Fix
 
@@ -467,7 +484,7 @@ Drop-in launcher update over `v0.4.3` with **0% DXIL shader-cache and 0% PSO-cac
 - **Interface Size / WebView Zoom (`Appearance → Interface size`):**
   - Added live UI scaling powered by Tauri's `getCurrentWebview().setZoom(...)` (with `core:webview:allow-set-webview-zoom` capability) and updated default window dimensions (`1040×700`, minimum `820×560`, dark `#0c0b0a` background on startup to prevent white flash).
 
-## 0.4.3 — HDR-Safe AMD RCAS/CAS Sharpening (Replacing NIS) + Native Hybrid Rockstar PC Keyboard & Mouse + PC Key-Cap Prompts (0% Shader & PSO Cache Impact)
+## 0.4.3 — HDR-Safe AMD RCAS/CAS Sharpening (Replacing NIS) + Native Hybrid PC Keyboard & Mouse + PC Key-Cap Prompts (0% Shader & PSO Cache Impact)
 
 Drop-in update over `v0.4.2` with **0% DXIL shader-cache and 0% PSO-cache invalidation** (all cached shaders, pipelines, saves, settings, and runtimes stay intact). Built with **Fat LTO (`x86-64-v3`)**, `_Mtx_init_in_situ` verified, `384/384` unit tests passing, and `vodka-launcher.exe` `0.4.3`:
 
@@ -475,9 +492,9 @@ Drop-in update over `v0.4.2` with **0% DXIL shader-cache and 0% PSO-cache invali
   - Dropped NVIDIA NIS (`nis/` removed) and added native compute shaders for **AMD FidelityFX RCAS** (default — analytical anti-ringing lobe bounds + single-pixel denoise damping for RT/DLSS) and **AMD FidelityFX CAS** (3×3 contrast-adaptive micro-contrast), selectable live via **VODKA Launcher** (**Settings → Upscaling & Frame Gen**), the in-game **F10 overlay**, `settings.ini` (`upscaler_sharpener = rcas | cas`), or `LARP_SHARPENER`.
   - Both shaders wrap linear pre-tonemap HDR in a hue-preserving perceptual Reinhard transform with a local neighborhood radiance ceiling, eliminating NIS's dark halos, shimmering midtones, and bloom blowups.
   - Default upscaler sharpening is now subtle **`0.2` HDR-safe RCAS** (`Auto (0.2)`), easily adjustable (`0.1`–`1.0`) or disabled (`Off`) live.
-- **Native Hybrid Rockstar PC Keyboard & Mouse Support (ported from `CNF-Mouse-Keyboard`, `Night6767/NativeKeyboardandMouse`, `Darner`, and `larpcity/larp`, GPL-3.0-or-later):**
+- **Native Hybrid PC Keyboard & Mouse Support (ported from `CNF-Mouse-Keyboard`, `Night6767/NativeKeyboardandMouse`, `Darner`, and `larpcity/larp`, GPL-3.0-or-later):**
   - **Surgical Native RAGE Action Bridge (`larp-hle/native_actions.rs`):** Scroll-wheel weapon switching (`WheelUp`/`WheelDown` on foot and in Weapon Wheel, leaving Map zoom & Menus untouched), `H` headlights without ducking, `G` quick-throw / detonate explosives, `X` swap camera shoulder while aiming (suppresses jump), `Ctrl` underwater dive, `RMB` car/boat drive-by aim without braking or opening Weapon Wheel, and **0 ms** instant minigame right-stick detection (lockpicking, hotwiring, fishing).
-  - **Per-Seat Driving, Boats, Aircraft & Smart Camera Auto-Center (`larp-hle/vehicle.rs`, `mouselook.rs`):** Land vehicles (`W`/`S` gas/brake, `Shift`/`Ctrl` lean, `Space` handbrake, `LMB` fire, `RMB` aim), boats (`Space` stays boat-to-boat jump), Cinematic Camera (`Space` Auto Drive, `LMB`/`RMB` speed), aircraft (`Q`/`E` rudder yaw, `Space` fire), wheelchair detection, and `VehicleAutoCenter = auto` (1.5 s GTA V PC free-look hold, `F8` cycles live).
+  - **Per-Seat Driving, Boats, Aircraft & Smart Camera Auto-Center (`larp-hle/vehicle.rs`, `mouselook.rs`):** Land vehicles (`W`/`S` gas/brake, `Shift`/`Ctrl` lean, `Space` handbrake, `LMB` fire, `RMB` aim), boats (`Space` stays boat-to-boat jump), Cinematic Camera (`Space` Auto Drive, `LMB`/`RMB` speed), aircraft (`Q`/`E` rudder yaw, `Space` fire), wheelchair detection, and `VehicleAutoCenter = auto` (1.5 s PC free-look hold, `F8` cycles live).
   - **PC Keyboard Key-Cap & PlayStation Button Prompts (`larp-game/prompts.rs`, `Prompts = auto`):** Replaces on-screen Xbox icons with crisp vector PC key caps dynamically matching `bindings.ini` (switchable to `auto`, `keys`, `xbox`, or `playstation`).
   - **Live `F10 → Controls` Editor & Upgraded Launcher Keybinds Tab (`menu.rs`, `bindings.rs`, `launcher`):** Live in-game rebinding (including `Mouse1`–`Mouse5` and `CapsLock`) with atomic saves, `0xE000` extended scan codes, Settings header/separator hover skip & scroll-edge clipping, controller coexistence without stationary mouse stealing focus, automatic default `bindings.ini` creation, and `Classic` in-game controller scheme reminders.
 

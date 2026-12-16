@@ -277,8 +277,15 @@ function isIntelGpu(): boolean {
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
 }
 
-function frameGenerationOptions(): SegmentedOption[] {
+/** The frame generator a launch uses: Auto is DLSS on NVIDIA, else XeSS (FSR when XeSS's files are missing). */
+function effectiveFrameGenerator(): string {
   const gen = settingValue('frame_generator')
+  if (gen !== 'default') return gen
+  return isNvidiaGpu() ? 'dlss' : 'xess'
+}
+
+function frameGenerationOptions(): SegmentedOption[] {
+  const gen = effectiveFrameGenerator()
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
   const fsrOnly2x = gen === 'fsr'
   if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
@@ -288,6 +295,34 @@ function frameGenerationOptions(): SegmentedOption[] {
   return segmentedTitleControls.frame_generation.map(opt =>
     opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
   )
+}
+
+/** DLSS frame generation needs an NVIDIA RTX card; FSR and XeSS stay open. */
+function frameGeneratorOptions(): SegmentedOption[] {
+  if (isNvidiaGpu()) return segmentedTitleControls.frame_generator
+  return segmentedTitleControls.frame_generator.map(opt =>
+    opt.value === 'dlss' ? { ...opt, disabled: true, title: 'Needs an NVIDIA GeForce RTX card.' } : opt,
+  )
+}
+
+/**
+ * On a card known not to be NVIDIA's, turn off what only runs there:
+ * Ray Reconstruction and DLSS INT8, and DLSS frame generation (to XeSS).
+ * An unread card is left alone so a later read cannot undo nothing.
+ */
+function dropNvidiaOnlySettings(): void {
+  if (!hardware?.gpu || isNvidiaGpu()) return
+  if (config?.launch && config.launch.dlssInt8 !== 'off') {
+    config.launch.dlssInt8 = 'off'
+    void saveConfig('DLSS INT8: Off (needs NVIDIA)').catch(() => undefined)
+  }
+  if (!config?.paths?.dataDir) return
+  if (settingValue('ray_reconstruction') === 'on') {
+    saveTitleSetting('ray_reconstruction', 'off', 'Ray Reconstruction (needs NVIDIA)')
+  }
+  if (settingValue('frame_generator') === 'dlss') {
+    saveTitleSetting('frame_generator', 'xess', 'Frame generator (DLSS needs NVIDIA)')
+  }
 }
 
 function larpRootDir(): string {
@@ -548,6 +583,7 @@ async function applyGraphicsPreset(
     config = reply.config
     values = reply.settings
     pendingSettingWrites = {}
+    dropNvidiaOnlySettings()
     if (tab === 'Play') {
       renderPane()
     } else if (tab === 'Settings') {
@@ -570,6 +606,9 @@ async function applyGraphicsPreset(
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
+  if ((key === 'ray_reconstruction' || key === 'dlssInt8') && !isNvidiaGpu()) {
+    return { disabled: true, offHint: 'Needs an NVIDIA GeForce RTX card.' }
+  }
   if (isGraphicsLocked() && (LOCKED_GRAPHICS_KEYS.has(key) || definitions.get(key)?.advanced)) {
     return {
       disabled: true,
@@ -579,7 +618,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
-  const gen = settingValue('frame_generator')
+  const gen = effectiveFrameGenerator()
 
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
@@ -911,7 +950,7 @@ function ingestLogMetrics(line: LogLine): void {
 function getPageTitleHtml(): string {
   if (tab === 'Setup') return esc(t('PC Setup'))
   if (tab !== 'Play') return esc(t(tab))
-  if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
+  if (process?.active && process.kind === 'play') return 'Game running'
   if (process?.active && process.kind === 'shaders') return esc(t('Prepare Shaders'))
   if (!ready) return 'Set up <b>VODKA</b>'
   return esc(t('Ready to play'))
@@ -1336,7 +1375,7 @@ function renderFirstRunSetup(): string {
           <div class="step-copy">
             <strong>Choose your game folder</strong>
             <small class="${pathStates.gameDir.state === 'error' ? 'bad' : ''}">${esc(
-              step1Done ? config.paths.gameDir : pathStates.gameDir.state === 'error' ? pathStates.gameDir.detail : 'Folder containing game_scarlett_master.exe',
+              step1Done ? config.paths.gameDir : pathStates.gameDir.state === 'error' ? pathStates.gameDir.detail : 'Game folder (with MicrosoftGame.config)',
             )}</small>
           </div>
           <button type="button" class="btn ${step1Done ? 'sm' : 'primary sm'}" data-pick="gameDir">
@@ -1373,7 +1412,7 @@ function renderMfgBannerOnPlay(): string {
   const stack = dlssFgStackState()
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
-  const genVal = settingValue('frame_generator')
+  const genVal = effectiveFrameGenerator()
   const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
 
   if (!stack.checked) return ''
@@ -1431,7 +1470,7 @@ function renderXessBannerOnPlay(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
-  const gen = settingValue('frame_generator')
+  const gen = effectiveFrameGenerator()
   const wantsXess = up === 'xess' || (fgActive && gen === 'xess')
   if (!wantsXess) return ''
   const missing = packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')
@@ -1497,7 +1536,7 @@ function renderQuickGraphicsInner(): string {
             ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
             : 'Inserts generated frames between rendered ones.',
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions(), locked) +
-          renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, locked || fgOff),
+          renderSegmentedHtml('setting', 'frame_generator', gen, frameGeneratorOptions(), locked || fgOff),
       )}
       ${row(
         'FPS cap',
@@ -1638,7 +1677,12 @@ function renderTitleSettingRow(def: Definition): string {
         <span class="slider-readout ${sl.isDefault ? 'is-default' : ''}" id="slider-readout-${esc(def.key)}">${esc(sl.text)}</span>
       </div>`
   } else if (!isRes && segmentedTitleControls[def.key]) {
-    const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
+    const segOptions =
+      def.key === 'frame_generation'
+        ? frameGenerationOptions()
+        : def.key === 'frame_generator'
+          ? frameGeneratorOptions()
+          : segmentedTitleControls[def.key]
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
   } else if (!isRes && isBinarySwitchDef(def)) {
     controlHtml = renderSegmentedHtml(
@@ -1880,7 +1924,7 @@ function renderDlssRuntimeCallouts(): string {
   const dlssAvailable = !getFieldDimState('dlssInt8').disabled
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
-  const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
+  const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && effectiveFrameGenerator() === 'xess')
   const features = [
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
@@ -2372,11 +2416,11 @@ function renderKeybindsTab(): string {
     <div class="callout">
       <div class="callout-body">
         <span class="callout-icon">${icons.info}</span>
-        <span class="callout-text"><strong>${esc(t('Control Preset:'))}</strong> ${esc(t("Defaults to GTA V (Classic) bindings (Shift sprints, Space jumps, Ctrl crouches, R reloads, V/M camera & map). Set GTA VI's in-game controller scheme (Pause → Settings → Controls) to Classic, or switch to GTA VI Standard below."))}</span>
+        <span class="callout-text"><strong>${esc(t('Control Preset:'))}</strong> ${esc(t("Defaults to Classic bindings (Shift sprints, Space jumps, Ctrl crouches, R reloads, V/M camera & map). Set the game's in-game controller scheme (Pause → Settings → Controls) to Classic, or switch to Standard below."))}</span>
       </div>
       <div class="callout-actions" style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
-        <button type="button" class="btn sm ${isClassicPreset ? 'primary' : ''}" data-kb-preset="classic">${esc(t('GTA V Default (Classic)'))}</button>
-        <button type="button" class="btn sm ${isStandardPreset ? 'primary' : ''}" data-kb-preset="standard">${esc(t('GTA VI Standard'))}</button>
+        <button type="button" class="btn sm ${isClassicPreset ? 'primary' : ''}" data-kb-preset="classic">${esc(t('Classic'))}</button>
+        <button type="button" class="btn sm ${isStandardPreset ? 'primary' : ''}" data-kb-preset="standard">${esc(t('Standard'))}</button>
       </div>
     </div>
 
@@ -2475,7 +2519,7 @@ function renderKeybindsTab(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">${esc(t('Native PC Actions'))}</span></div>
-            <p class="setting-desc">${esc(t("Hooks GTA VI's native control system for H headlights, G quick-throw, X shoulder swap, Ctrl dive, RMB drive-by aim, and 0 ms minigame detection."))}</p>
+            <p class="setting-desc">${esc(t("Hooks the game's native control system for H headlights, G quick-throw, X shoulder swap, Ctrl dive, RMB drive-by aim, and 0 ms minigame detection."))}</p>
           </div>
           <div class="setting-control-cell">
             <label class="switch">
@@ -2514,7 +2558,7 @@ function renderKeybindsTab(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">${esc(t('Vehicle Camera Auto-Center'))}</span></div>
-            <p class="setting-desc">${esc(t('Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.'))}</p>
+            <p class="setting-desc">${esc(t('Auto holds the camera free for 1.5s after mouse motion (PC-style feel). F8 cycles live in-game.'))}</p>
           </div>
           <div class="setting-control-cell">
             <div class="segmented" role="radiogroup" aria-label="${esc(t('Vehicle Camera Auto-Center'))}">${autoCenterOptions
@@ -3742,6 +3786,7 @@ async function refreshSettings(report = false): Promise<void> {
     if (request !== settingsRequest) return
     const changed = JSON.stringify(snapshot) !== JSON.stringify(values)
     values = snapshot
+    dropNvidiaOnlySettings()
     if (changed) {
       if (tab === 'Play') updateQuickGraphics()
       else if (tab === 'Settings') refreshSettingsViewPreservingFocus()
@@ -3808,9 +3853,85 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
 
+const RESERVED_ENV_KEYS = new Set([
+  'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'USERPROFILE',
+  'TEMP',
+  'TMP',
+  'LARP_GAME_DIR',
+  'LARP_DATA_DIR',
+  'LARP_CACHE_DIR',
+  'LARP_SHADER_REPLACE',
+  'LARP_MFG_UNLOCKER',
+  'LARP_DLSS_PATH',
+  'LARP_FSR_PATH',
+  'LARP_XESS_PATH',
+  'LARP_STREAMLINE_DIR',
+  'LARP_MNK_BINDINGS',
+])
+
+/**
+ * Saves what is typed in the Add Variable fields. Accepts `KEY=VALUE` pasted
+ * into the name field. Returns `'empty'` when nothing is typed, `'invalid'`
+ * when it cannot be saved (a notice says why), `'saved'` otherwise. Called by
+ * the + Add button, Enter in either field, and Play (so a typed but unadded
+ * variable is not silently dropped).
+ */
+async function commitCustomEnvInput(): Promise<'empty' | 'invalid' | 'saved'> {
+  const keyEl = el<HTMLInputElement>('custom-env-key')
+  const valEl = el<HTMLInputElement>('custom-env-val')
+  let rawKey = (keyEl?.value ?? '').trim()
+  let val = (valEl?.value ?? '').trim()
+  if (!rawKey && !val) return 'empty'
+  const eq = rawKey.indexOf('=')
+  if (eq > 0 && !val) {
+    val = rawKey.slice(eq + 1).trim()
+    rawKey = rawKey.slice(0, eq).trim()
+  }
+  const key = rawKey.toUpperCase()
+  if (!key || !/^[A-Za-z0-9_]{1,128}$/.test(key)) {
+    setNotice(t('Invalid variable name (use letters, digits, underscores).'), true)
+    keyEl?.focus()
+    return 'invalid'
+  }
+  if (RESERVED_ENV_KEYS.has(key)) {
+    setNotice(`Cannot override managed or system environment variable: ${key}`, true)
+    keyEl?.focus()
+    return 'invalid'
+  }
+  if (/[\0\r\n]/.test(val)) {
+    setNotice(`Invalid environment variable value for ${key}`, true)
+    valEl?.focus()
+    return 'invalid'
+  }
+  const prev = { ...(config.launch.customEnv ?? {}) }
+  const env: Values = {}
+  for (const [existingKey, existingVal] of Object.entries(prev)) {
+    if (existingKey.toUpperCase() !== key) env[existingKey] = existingVal
+  }
+  env[key] = val
+  config.launch.customEnv = env
+  drawSettingsTabContent()
+  try {
+    await saveConfig(`${key}=${val}`)
+    return 'saved'
+  } catch {
+    config.launch.customEnv = prev
+    drawSettingsTabContent()
+    return 'invalid'
+  }
+}
+
 async function launchProcess(kind: ProcessKind): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
+  if (kind === 'play' && (await commitCustomEnvInput()) === 'invalid') return
   starting = true
   resetLiveMetrics(kind)
   updateChrome()
@@ -4038,13 +4159,14 @@ function applyBestPreset(): void {
     pendingSettingWrites.upscaler_mode = 'ultra quality'
     pendingSettingWrites.upscaler_sharpening = '0.3'
     pendingSettingWrites.frame_generation = 'off'
-    pendingSettingWrites.frame_generator = 'fsr'
+    // Auto: XeSS frame generation where its files are, else FSR.
+    pendingSettingWrites.frame_generator = 'default'
     pendingSettingWrites.frame_rate = '60'
     values.upscaler = 'fsr'
     values.upscaler_mode = 'ultra quality'
     values.upscaler_sharpening = '0.3'
     values.frame_generation = 'off'
-    values.frame_generator = 'fsr'
+    delete values.frame_generator
     values.frame_rate = '60'
     void flushSettingWrites('FSR Ultra Quality, sharpening 0.3, 60 fps cap, frame generation off')
   }
@@ -4642,7 +4764,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
 }
 
 /* ============================================================================
- * Auto-Updater (GitHub Releases, git.gtahub.st mirror)
+ * Auto-Updater (GitHub Releases)
  * ============================================================================ */
 
 function drawUpdateUi(): void {
@@ -4846,59 +4968,7 @@ function wireEvents(): void {
         })
         return
       } else if (button.dataset.action === 'add-custom-env') {
-        const keyEl = el<HTMLInputElement>('custom-env-key')
-        const valEl = el<HTMLInputElement>('custom-env-val')
-        const key = (keyEl?.value ?? '').trim().toUpperCase()
-        const val = (valEl?.value ?? '').trim()
-        if (!key || !/^[A-Za-z0-9_]{1,128}$/.test(key)) {
-          setNotice(t('Invalid variable name (use letters, digits, underscores).'), true)
-          keyEl?.focus()
-          return
-        }
-        const reservedEnvKeys = new Set([
-          'PATH',
-          'PATHEXT',
-          'SYSTEMROOT',
-          'WINDIR',
-          'COMSPEC',
-          'APPDATA',
-          'LOCALAPPDATA',
-          'USERPROFILE',
-          'TEMP',
-          'TMP',
-          'LARP_GAME_DIR',
-          'LARP_DATA_DIR',
-          'LARP_CACHE_DIR',
-          'LARP_SHADER_REPLACE',
-          'LARP_MFG_UNLOCKER',
-          'LARP_DLSS_PATH',
-          'LARP_FSR_PATH',
-          'LARP_XESS_PATH',
-          'LARP_STREAMLINE_DIR',
-          'LARP_MNK_BINDINGS',
-        ])
-        if (reservedEnvKeys.has(key)) {
-          setNotice(`Cannot override managed or system environment variable: ${key}`, true)
-          keyEl?.focus()
-          return
-        }
-        if (/[\0\r\n]/.test(val)) {
-          setNotice(`Invalid environment variable value for ${key}`, true)
-          valEl?.focus()
-          return
-        }
-        const prev = { ...(config.launch.customEnv ?? {}) }
-        const env: Values = {}
-        for (const [existingKey, existingVal] of Object.entries(prev)) {
-          if (existingKey.toUpperCase() !== key) env[existingKey] = existingVal
-        }
-        env[key] = val
-        config.launch.customEnv = env
-        drawSettingsTabContent()
-        void saveConfig(`${key}=${val}`).catch(() => {
-          config.launch.customEnv = prev
-          drawSettingsTabContent()
-        })
+        void commitCustomEnvInput()
         return
       } else if (button.dataset.kbPreset && bindingsState) {
         const preset = button.dataset.kbPreset
@@ -4911,7 +4981,7 @@ function wireEvents(): void {
           bindingsState.keys['Sprint'] = []
           bindingsState.sprintMode = 'hold'
           drawSettingsTabContent()
-          void persistBindings('Applied Default (GTA VI Standard) preset')
+          void persistBindings('Applied Default (Standard) preset')
         } else if (preset === 'classic') {
           bindingsState.keys['A'] = ['Shift', 'Enter']
           bindingsState.keys['B'] = ['R', 'Backspace']
@@ -5182,6 +5252,12 @@ function wireEvents(): void {
         }
         const token = domKeyToToken(event)
         if (token) commitCapturedKey(token)
+        return
+      }
+      const target = event.target as HTMLElement | null
+      if (event.key === 'Enter' && (target?.id === 'custom-env-key' || target?.id === 'custom-env-val')) {
+        event.preventDefault()
+        void commitCustomEnvInput()
         return
       }
       if (event.key === 'Escape' && paletteOpen) {
@@ -5630,6 +5706,7 @@ async function main(): Promise<void> {
   void invoke<Hardware>('hardware_info')
     .then(result => {
       hardware = result
+      dropNvidiaOnlySettings()
       if (tab === 'Play') {
         updateFactsBar()
         updateQuickGraphics()

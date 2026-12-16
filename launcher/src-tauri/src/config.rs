@@ -9,7 +9,58 @@ use serde::{Deserialize, Serialize};
 
 use crate::settings::{self, DEFAULT, SETTINGS};
 
-pub const GAME_EXE: &str = "game_scarlett_master.exe";
+/// The title's manifest, beside its executable in every GDK game folder.
+pub const MANIFEST: &str = "MicrosoftGame.config";
+
+/// The executable the title's manifest names (`<Executable Name="...">`), when it is in `dir`.
+pub fn title_exe(dir: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(dir.join(MANIFEST)).ok()?;
+    manifest_exe(&text).map(|name| dir.join(name)).filter(|exe| exe.is_file())
+}
+
+/// The first `<Executable Name="...">` of a manifest: a bare `.exe` file name, or None.
+pub fn manifest_exe(text: &str) -> Option<&str> {
+    let tag = &text[text.find("<Executable ")?..];
+    let tag = &tag[..tag.find('>')?];
+    let at = tag.find("Name=")? + "Name=".len();
+    let quote = tag[at..].chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let rest = &tag[at + 1..];
+    let name = &rest[..rest.find(quote)?];
+    let bare = !name.is_empty() && !name.contains(['/', '\\', ':']);
+    (bare && name.to_ascii_lowercase().ends_with(".exe")).then_some(name)
+}
+
+/// Test helper: a game folder whose manifest names `title.exe`, with that file in it.
+#[cfg(test)]
+pub fn write_test_title(dir: &Path, exe_bytes: &[u8]) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join(MANIFEST),
+        r#"<Game><ExecutableList><Executable Name="title.exe" Id="Game" /></ExecutableList></Game>"#,
+    )
+    .unwrap();
+    fs::write(dir.join("title.exe"), exe_bytes).unwrap();
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::manifest_exe;
+
+    #[test]
+    fn reads_the_executable_name() {
+        let m = r#"<Game><ExecutableList><Executable Name="a_b.exe" Id="Game" TargetDeviceFamily="XboxSeries"/></ExecutableList></Game>"#;
+        assert_eq!(manifest_exe(m), Some("a_b.exe"));
+        assert_eq!(manifest_exe("<Executable Name='x.EXE'/>"), Some("x.EXE"));
+    }
+
+    #[test]
+    fn refuses_paths_and_non_executables() {
+        assert_eq!(manifest_exe(r#"<Executable Name="..\evil.exe"/>"#), None);
+        assert_eq!(manifest_exe(r#"<Executable Name="C:evil.exe"/>"#), None);
+        assert_eq!(manifest_exe(r#"<Executable Name="data.dll"/>"#), None);
+        assert_eq!(manifest_exe("<Game/>"), None);
+    }
+}
 pub const THEME_TOKENS: &[&str] = &[
     "bg",
     "bg-elevated",
@@ -227,7 +278,7 @@ impl Config {
                 [cwd.as_deref(), beside, beside.and_then(Path::parent)]
                     .into_iter()
                     .flatten()
-                    .find(|dir| dir.join(GAME_EXE).is_file())
+                    .find(|dir| title_exe(dir).is_some())
                     .map(Path::to_owned)
             })
             .unwrap_or_default();
@@ -545,8 +596,8 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     match key {
         "gameDir" => {
             ensure!(
-                absolute(path)?.join(GAME_EXE).is_file(),
-                "Select the folder containing {GAME_EXE}"
+                title_exe(&absolute(path)?).is_some(),
+                "Select the game folder (the one with {MANIFEST} and the executable it names)"
             );
         }
         "larpExe" => {

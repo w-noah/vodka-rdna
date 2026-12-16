@@ -95,8 +95,8 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
 #[test]
 fn replacements_keep_the_visibility_in_the_high_bits() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    if !dir.is_dir() {
-        // vodka-rdna keeps no replacement shader sources (they come from VODKA's release).
+    if !dir.join("96ccb14ef981fd85.compute.hlsl").is_file() {
+        // vodka-rdna keeps these replacement shader sources out of the repo (they come from VODKA's release).
         return;
     }
     for hash in [

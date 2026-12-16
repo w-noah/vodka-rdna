@@ -18,7 +18,18 @@ name: Claude PR review and merge
 # `pull_request_target` on public repositories by default, so a fork's pull
 # request is reviewed on `workflow_run`, once its Lint run has finished:
 # that runs this file as it is on main, with secrets. Forks are reviewed
-# only, never merged automatically. In every case:
+# only, never merged automatically.
+#
+# A first-time contributor's Lint run waits for a maintainer's approval, so
+# `workflow_run` alone would leave their pull request unreviewed. `sweep`
+# therefore looks for open fork pull requests whose head commit has no
+# `claude-review` status yet and starts this workflow for each one
+# (`workflow_dispatch`, at most 5 per sweep). It runs after every Lint run on
+# a push to main, on the schedule (which GitHub may run hours late), and by
+# hand (Run workflow with no number). The review job writes that status on
+# the commit it reviewed, so each commit is reviewed once. To review one pull
+# request again by hand: Actions -> this workflow -> Run workflow, with its
+# number. In every case:
 #   - the pull request's code is never run here; the base branch is checked
 #     out (not the merge commit this event checks out by default), and Claude
 #     reads the diff through the GitHub API;
@@ -36,21 +47,66 @@ on:
   workflow_run:
     workflows: [Lint]
     types: [completed]
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to review (empty sweeps every unreviewed fork pull request)
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: claude-pr-${{ github.event.pull_request.number || github.event.workflow_run.head_branch }}
+  group: claude-pr-${{ github.event.pull_request.number || inputs.pr || github.event.workflow_run.head_branch || 'sweep' }}
   cancel-in-progress: true
 
 jobs:
+  sweep:
+    name: Find unreviewed pull requests from forks
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push') ||
+      (github.event_name == 'workflow_dispatch' && inputs.pr == '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pull-requests: read
+      statuses: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          set -euo pipefail
+          started=0
+          while read -r n sha; do
+            [[ -n "$n" ]] || continue
+            (( started < 5 )) || { echo "5 started; the rest wait for the next sweep"; break; }
+            seen=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/statuses" \
+              --jq '[.[] | select(.context == "claude-review")] | length')
+            (( seen == 0 )) || continue
+            echo "starting a review of #$n at ${sha:0:7}"
+            # Pending at once, so the next sweep does not start it twice.
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$sha" -f state=pending \
+              -f context=claude-review -f description="Claude review queued" >/dev/null
+            gh workflow run claude-pr.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f pr="$n"
+            started=$((started + 1))
+          done < <(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --json number,headRefOid,isDraft,isCrossRepository \
+            --jq '.[] | select(.isCrossRepository and (.isDraft | not)) | "\(.number) \(.headRefOid)"')
+
   pr:
     name: Which pull request
+    if: >-
+      github.event_name != 'schedule' &&
+      !(github.event_name == 'workflow_dispatch' && inputs.pr == '')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       pull-requests: read
+      statuses: read
     outputs:
       run: ${{ steps.pr.outputs.run }}
       number: ${{ steps.pr.outputs.number }}
@@ -69,6 +125,7 @@ jobs:
           PR_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          INPUT_PR: ${{ inputs.pr }}
           RUN_EVENT: ${{ github.event.workflow_run.event }}
           RUN_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           RUN_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
@@ -82,6 +139,14 @@ jobs:
             [[ "$PR_REPO" == "$GITHUB_REPOSITORY" ]] || skip "a fork (reviewed on workflow_run)"
             [[ "$PR_DRAFT" == "false" ]] || skip "a draft"
             number=$PR_NUMBER sha=$PR_SHA base=$PR_BASE author=$PR_AUTHOR fork=false
+          elif [[ "$EVENT" == "workflow_dispatch" ]]; then
+            [[ "$INPUT_PR" =~ ^[0-9]+$ ]] || { echo "not a number: $INPUT_PR"; exit 1; }
+            found=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$INPUT_PR" \
+              --jq '[.number, .head.sha, .base.sha, .user.login, .draft, .state, (.head.repo.full_name // "")] | @tsv')
+            IFS=$'\t' read -r number sha base author draft state repo <<< "$found"
+            [[ "$state" == "open" ]] || skip "#$number is $state"
+            [[ "$draft" == "false" ]] || skip "a draft"
+            if [[ "$repo" == "$GITHUB_REPOSITORY" ]]; then fork=false; else fork=true; fi
           else
             [[ "$RUN_EVENT" == "pull_request" ]] || skip "Lint ran for $RUN_EVENT"
             [[ "$RUN_REPO" != "$GITHUB_REPOSITORY" ]] || skip "not a fork (reviewed on pull_request)"
@@ -90,6 +155,10 @@ jobs:
             [[ -n "$found" ]] || skip "no open pull request at $RUN_SHA (a newer push has its own Lint run)"
             IFS=$'\t' read -r number sha base author draft <<< "$found"
             [[ "$draft" == "false" ]] || skip "a draft"
+            # The sweep may have reviewed (or queued) this commit already.
+            seen=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/statuses" \
+              --jq '[.[] | select(.context == "claude-review")] | length')
+            (( seen == 0 )) || skip "already reviewed at ${sha:0:7}"
             fork=true
           fi
           {
@@ -107,6 +176,7 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
+      statuses: write
     steps:
       # The base branch, never the pull request's head or merge commit.
       - uses: actions/checkout@v5
@@ -130,6 +200,8 @@ jobs:
           # Outside contributors have no write access: review them anyway.
           # Claude can only read, and comment on and label this pull request.
           allowed_non_write_users: "*"
+          # The sweep starts reviews of fork pull requests as this bot.
+          allowed_bots: "github-actions,github-actions[bot]"
           claude_args: |
             --model claude-opus-5-5
             --max-turns 80
@@ -177,6 +249,20 @@ jobs:
               request changes and say why.
 
             Do not merge, close, or edit the pull request's title, body or code.
+
+      # Marks the commit as reviewed, so the sweep does not start it again.
+      - name: Record the review on the commit
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.pr.outputs.sha }}
+          OUTCOME: ${{ job.status }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [[ "$OUTCOME" == "success" ]]; then state=success desc="Claude review posted"
+          else state=error desc="Claude review did not finish: run it again by hand"; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$state" \
+            -f context=claude-review -f description="$desc" -f target_url="$URL" >/dev/null
 
   merge:
     name: Merge when every rule holds

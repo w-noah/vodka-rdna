@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
-    config::{self, Config, GAME_EXE},
+    config::{self, Config},
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
@@ -207,6 +207,21 @@ pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
         .parent()
         .context("The LARP executable needs a parent directory")?
         .to_owned())
+}
+
+/// Whether Intel's XeSS frame generation is the generator for this launch:
+/// asked for by name, or the generator left on Auto where there is no DLSS
+/// frame generation (no Streamline) and Intel's frame generation and latency
+/// libraries are in `xess_dir`. FSR's frame generation trails the shadow and
+/// rear of a driven vehicle where XeSS's does not.
+fn xess_generates(generator: Option<&str>, streamline: bool, xess_dir: &Path) -> bool {
+    match generator {
+        Some("xess") => true,
+        None | Some("default") | Some("") => {
+            !streamline && xess_dir.join("libxess_fg.dll").is_file() && xess_dir.join("libxell.dll").is_file()
+        }
+        _ => false,
+    }
 }
 
 fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str) -> Option<PathBuf> {
@@ -502,11 +517,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     let launch = &config.launch;
     let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
-    let xess_fg_mult = if saved_settings
-        .get("frame_generator")
-        .map(String::as_str)
-        == Some("xess")
-    {
+    let xess_fg_mult = if xess_generates(
+        saved_settings.get("frame_generator").map(String::as_str),
+        streamline_dir.is_some(),
+        &xess_dir,
+    ) {
         match saved_settings.get("frame_generation").map(String::as_str) {
             Some("2x") => Some("2"),
             Some("3x") => Some("3"),
@@ -631,7 +646,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     child
         .arg("run")
-        .arg(paths.game_dir.join(GAME_EXE))
+        .arg(config::title_exe(&paths.game_dir).with_context(|| {
+            format!("No executable named by {} in the game folder", config::MANIFEST)
+        })?)
         .arg("--execute")
         .args(["--console", &launch.console]);
     for (flag, value) in [
@@ -809,7 +826,7 @@ impl Runner {
         let mut first = prepare_command(&config, &root, kind)?;
         let safe_marker = base.join(SAFE_START_MARKER);
         let recompile_marker = base.join(UPDATE_RECOMPILE_MARKER);
-        let safe_start = kind == Kind::Play && safe_marker.is_file();
+        let safe_start = kind == Kind::Play && take_safe_start(&safe_marker);
         if safe_start {
             apply_safe_start(&mut first);
         }
@@ -900,7 +917,7 @@ impl Runner {
                 output.note(format!("Custom env: {pairs}"));
             }
             if safe_start {
-                output.note("Safe start: the last Play ended with a GPU device reset, so this start runs once with frame generation and Anti-Lag off. Your settings are unchanged: the next start after a clean exit uses them again.");
+                output.note("Safe start: the last Play ended with a GPU device reset, so this start runs with frame generation and Anti-Lag off. Your settings are unchanged: the next start uses them again.");
             }
             let result = runner.run(first, &config, &root, &recompile_marker, &mut output);
             let mut safe_next = false;
@@ -909,15 +926,12 @@ impl Runner {
                     if kind == Kind::Shaders && report.exit.success() && recompile_marker.is_file() {
                         let _ = fs::remove_file(&recompile_marker);
                     }
-                    if kind == Kind::Play {
-                        if report.exit.success() {
-                            if safe_start {
-                                let _ = fs::remove_file(&safe_marker);
-                                output.note("Safe start: clean exit; the next start uses your settings again");
-                            }
-                        } else if report.panic.is_none() && device_lost(report.exit.code()) {
-                            safe_next = fs::write(&safe_marker, b"gpu device reset\n").is_ok();
-                        }
+                    if kind == Kind::Play
+                        && !report.exit.success()
+                        && report.panic.is_none()
+                        && device_lost(report.exit.code())
+                    {
+                        safe_next = fs::write(&safe_marker, b"gpu device reset\n").is_ok();
                     }
                 }
             }
@@ -1255,9 +1269,23 @@ fn first_start_prepare(root: &Path, cache_dir: &Path) -> bool {
 }
 
 /// In the launcher's logs folder after a Play that ended with a GPU device
-/// reset, so the next Play is a safe start ([`apply_safe_start`]). Removed by
-/// the next clean exit; the saved settings are never changed.
+/// reset, so the next Play is a safe start ([`apply_safe_start`]). That Play
+/// takes it ([`take_safe_start`]), however it ends; the saved settings are
+/// never changed.
 const SAFE_START_MARKER: &str = "logs/safe-next-start";
+
+/// Whether this Play is a safe start: the marker is there. It is removed as
+/// it is read, so the safe start is one start only. It used to be removed
+/// only by a Play that exited cleanly, and a safe start stopped from the
+/// launcher, or ended by anything other than a device reset, kept it: frame
+/// generation then stayed off on every later start, at half the shown FPS.
+fn take_safe_start(marker: &Path) -> bool {
+    if !marker.is_file() {
+        return false;
+    }
+    let _ = fs::remove_file(marker);
+    true
+}
 
 /// Written after the launcher pulls an update (or detects a version change on
 /// startup), so the next Play forces `prepare-shaders --pipelines` to finish
@@ -1406,7 +1434,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             if lower.contains("+0x3e42541") {
                 "Game Assertion (0x80000003): Missing data\\ttdb\\graphics\\ttdb_graphics.ttpf in your game folder. Re-verify your game dump.".into()
             } else if lower.contains("+0x2237178") || lower.contains("+0x2237320") {
-                "Game Assertion (0x80000003): Missing or corrupted appdata0.rpf. Ensure game_scarlett_master.exe is in the same folder as your .rpf files.".into()
+                "Game Assertion (0x80000003): Missing or corrupted appdata0.rpf. Ensure the game executable is in the same folder as your .rpf files.".into()
             } else if lower.contains("+0x2219650") {
                 "Game Assertion (0x80000003): Series S does not support Native/DLAA upscaler mode. Set Upscaler Mode to Quality or Performance.".into()
             } else if lower.contains("+0x1ce6e13") || lower.contains("+0x29defb1") {
@@ -1419,7 +1447,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
         }
         0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
         78 => {
-            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer).".into()
+            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which the game requires (RTX 20-series / RX 6000-series or newer).".into()
         }
         _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
     }
@@ -1471,6 +1499,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn auto_generator_is_xess_where_its_files_are_and_streamline_is_not() {
+        let dir = std::env::temp_dir().join(format!("larp-xess-auto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(xess_generates(Some("xess"), true, &dir));
+        assert!(!xess_generates(None, false, &dir), "no XeSS files");
+        fs::write(dir.join("libxess_fg.dll"), b"").unwrap();
+        fs::write(dir.join("libxell.dll"), b"").unwrap();
+        assert!(xess_generates(None, false, &dir));
+        assert!(xess_generates(Some("default"), false, &dir));
+        assert!(!xess_generates(None, true, &dir), "Streamline there: DLSS");
+        assert!(!xess_generates(Some("fsr"), false, &dir));
+        assert!(!xess_generates(Some("dlss"), false, &dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cpp_exceptions_show_what_was_thrown() {
         let tail = "unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc569a (C++ .J = 0x887e0003 thrown)\ntitle said: D3D12 XDXR Error:";
         let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail);
@@ -1491,6 +1536,18 @@ mod tests {
             assert!(!device_lost(Some(code as i32)), "{code:#x}");
         }
         assert!(!device_lost(None));
+    }
+
+    #[test]
+    fn a_safe_start_is_one_start_however_it_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join(SAFE_START_MARKER);
+        assert!(!take_safe_start(&marker), "no marker, no safe start");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, b"gpu device reset\n").unwrap();
+        assert!(take_safe_start(&marker));
+        assert!(!marker.exists(), "taken as it is read, before the run ends");
+        assert!(!take_safe_start(&marker), "the start after it uses the settings again");
     }
 
     #[test]
@@ -1548,7 +1605,7 @@ mod tests {
         let runtime = game.join("bin").join("dlss-int8");
         fs::create_dir_all(&runtime).unwrap();
         fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
-        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        config::write_test_title(&game, b"exe");
         let mut config = Config {
             paths: config::Paths {
                 game_dir: game,
@@ -1676,7 +1733,7 @@ mod tests {
         let runtime = game.join("bin").join("dlss-int8");
         fs::create_dir_all(&runtime).unwrap();
         fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
-        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        config::write_test_title(&game, b"exe");
         let mut config = Config {
             paths: config::Paths {
                 game_dir: game,
@@ -1790,7 +1847,7 @@ mod tests {
         fs::create_dir_all(&game).unwrap();
         let exe = root.join("vodka.exe");
         fs::write(&exe, b"").unwrap();
-        fs::write(game.join(GAME_EXE), b"").unwrap();
+        config::write_test_title(&game, b"");
 
         let mut config = Config::initial(dir.path());
         config.paths.game_dir = game;
@@ -1823,7 +1880,7 @@ mod tests {
         fs::create_dir_all(&game).unwrap();
         let exe = root.join("vodka.exe");
         fs::write(&exe, b"").unwrap();
-        fs::write(game.join(GAME_EXE), b"").unwrap();
+        config::write_test_title(&game, b"");
 
         let mut config = Config::initial(dir.path());
         config.paths.game_dir = game;

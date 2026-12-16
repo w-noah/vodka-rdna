@@ -98,6 +98,13 @@ impl At {
         let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
         f(a)
     }
+    /// # Safety
+    /// `rva` is a title function of these arguments.
+    unsafe fn call2(&self, rva: usize, a: u64, b: u64) -> u64 {
+        // SAFETY: by the caller.
+        let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
+        f(a, b)
+    }
     /// `d3dx_format_bits_per_element_q(format) -> bits`.
     fn bits(&self, format: u8) -> u32 {
         // SAFETY: the title's function of one argument.
@@ -366,6 +373,46 @@ extern "system" fn free_copy_dest(item: u64) -> u64 {
     0
 }
 
+/// Retargets stack-local `LinearLayout::Init(layout, &item->desc)` call sites
+/// (image export, full photo JPEG `GA411_*`, and center-cropped thumbnail JPEG
+/// `GA811_*`) that index `item + 0x18` directly via `LinearLayout::vt+0x10`:
+/// when `item + 0x18` is a layer-owned `ItemBlock` with D3D12 256-byte pitch
+/// padding, adjust the initialized row and slice pitches to match `RowPitch`
+/// without altering the `ItemBlock` itself (other readers still use the item's
+/// `XGTextureAddressComputer` layout at `item + 0x38` with `RowPitch`).
+extern "system" fn linear_layout_init(layout: u64, desc: u64) -> u64 {
+    let t = at();
+    // SAFETY: `linear_layout_init` takes `(layout, desc)` and returns `u64`.
+    let ret = unsafe { t.call2(t.c.calls.linear_layout_init, layout, desc) };
+    if layout != 0 && desc >= 8 {
+        let layout_addr = layout as usize;
+        // SAFETY: at these call sites `desc == item + 8`, so `desc + 0x10` is `item + 0x18`.
+        let src = unsafe { get::<usize>((desc as usize) + 0x10) };
+        if let Some((block_pitch, block_rows)) = buffers::item_pitch_and_rows(src) {
+            // SAFETY: `layout` was just initialized by `tex_linear_layout_init_q`.
+            unsafe {
+                let orig_pitch = get::<u32>(layout_addr + 0x18);
+                let orig_rows = get::<u32>(layout_addr + 0x20);
+                if let Some((row_pitch, slice_pitch)) =
+                    buffers::linear_layout_pitches(orig_pitch, orig_rows, block_pitch, block_rows)
+                {
+                    put::<u32>(layout_addr + 0x08, row_pitch);
+                    put::<u32>(layout_addr + 0x0C, slice_pitch);
+                    put::<u32>(layout_addr + 0x18, row_pitch);
+                    put::<u32>(layout_addr + 0x1C, slice_pitch);
+                    static LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            "copies back: adjusted LinearLayout pitch for readback item block: {orig_pitch} -> {row_pitch} ({orig_rows} rows)"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    ret
+}
+
 /// Whether an item of a card-written texture was said.
 static ITEM_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -548,6 +595,15 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             site.rva
         ));
     }
+    for layout_site in c.linear_layout_inits {
+        // SAFETY: as above.
+        if unsafe { std::slice::from_raw_parts((base + layout_site.rva) as *const u8, 5) } != layout_site.bytes {
+            return Err(format!(
+                "the direct LinearLayout::Init call at title+{:#x} is not the code the table names (copies back)",
+                layout_site.rva
+            ));
+        }
+    }
     let _ = AT.set(At { c, base });
     // SAFETY: a direct call of this exact image, compared above; the hook
     // has the called function's signature; no title code runs yet.
@@ -557,6 +613,26 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             site.rva
         ),
         Err(e) => panic!("the water query step's call at title+{:#x} not changed after it was compared: {e}", site.rva),
+    }
+    for layout_site in c.linear_layout_inits {
+        // SAFETY: a direct call of this exact image, compared above; the hook
+        // has `tex_linear_layout_init_q`'s signature; no title code runs yet.
+        match unsafe {
+            larp_loader::call_site(
+                base + layout_site.rva,
+                &layout_site.bytes,
+                linear_layout_init as *const () as usize,
+            )
+        } {
+            Ok(()) => tracing::debug!(
+                "hook: LinearLayout::Init call at title+{:#x} calls the layer (copies back)",
+                layout_site.rva
+            ),
+            Err(e) => panic!(
+                "LinearLayout::Init call at title+{:#x} not changed after it was compared: {e}",
+                layout_site.rva
+            ),
+        }
     }
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at
