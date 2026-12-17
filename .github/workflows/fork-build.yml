@@ -14,15 +14,10 @@ on:
         required: false
         default: ''
   push:
-    branches:
-      - dualsense-parity
-      - touchpad-sdl
+    # 只认 tag：分支推送不再触发（之前每推一次 dualsense-parity 都会白跑一个只编不发的 run）。
+    # 分支上的代码最终都要打 tag 才发版，同一棵树在发版那次会重编一遍，不必提前编。
     tags:
       - 'v*'
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.github/workflows/**'   # 只改 CI 自身不该重编包
 
 concurrency:
   # 带 tag 的那次（发版）和推分支触发的那次各占一组，免得互相 cancel 掉。
