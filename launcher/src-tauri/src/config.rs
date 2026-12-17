@@ -99,7 +99,7 @@ pub struct LaunchOptions {
     pub card_budget: Option<u64>,
     pub kept_mips_mb: Option<u64>,
     pub ultimate_edition: bool,
-    pub vice_city_pack: bool,
+    pub add_on_pack: bool,
     pub dlss_preset: String,
     pub dlss_int8: String,
     pub rt: String,
@@ -125,6 +125,8 @@ pub struct LaunchOptions {
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
     pub diagnostic_mode: bool,
+    /// Start `vodka-znver5.exe` on an AMD Zen 5 CPU that runs it (`crate::cpu`).
+    pub cpu_optimized: bool,
     #[serde(default)]
     pub graphics_preset: String,
     #[serde(default)]
@@ -143,7 +145,7 @@ impl Default for LaunchOptions {
             card_budget: None,
             kept_mips_mb: None,
             ultimate_edition: false,
-            vice_city_pack: false,
+            add_on_pack: false,
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
@@ -169,6 +171,7 @@ impl Default for LaunchOptions {
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
             diagnostic_mode: false,
+            cpu_optimized: true,
             graphics_preset: String::new(),
             graphics_override: false,
             custom_env: BTreeMap::new(),

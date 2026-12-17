@@ -54,6 +54,12 @@ pub fn zip_logs(base: &Path, root: &Path, config: &Config) -> Result<PathBuf> {
     }
     let exe = &config.paths.larp_exe;
     specs.push_str(&format!("vodka.exe: {}\n", exe.display()));
+    specs.push_str(&format!(
+        "game program: {} (Zen 5 CPU: {}, optimized build: {})\n",
+        crate::cpu::game_exe(exe, config.launch.cpu_optimized).display(),
+        crate::cpu::runs_zen5(),
+        config.launch.cpu_optimized
+    ));
     specs.push_str(&format!("diagnostic_mode: {}\n", config.launch.diagnostic_mode));
 
     let logs = base.join("logs");

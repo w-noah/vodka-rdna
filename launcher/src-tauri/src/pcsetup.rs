@@ -365,6 +365,52 @@ fn check_gpu(facts: &Facts) -> Check {
     }
 }
 
+/// The game's memory tuning on an RX 9000 (RDNA 4) card
+/// (`hardware::RDNA4_MEMORY_ENV`): on by default there, unless the player
+/// set one of its variables off (custom environment variables first, then
+/// the launcher's own environment). Other AMD cards: off, said as info.
+fn check_memory_tuning(facts: &Facts, custom_env: &std::collections::BTreeMap<String, String>) -> Option<Check> {
+    memory_tuning(facts.vendor, crate::hardware::is_rdna4(Some(facts.vendor), Some(&facts.gpu)), |key| {
+        custom_env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var(key).ok())
+    })
+}
+
+fn memory_tuning(vendor: u32, rdna4: bool, set: impl Fn(&str) -> Option<String>) -> Option<Check> {
+    let title = "Memory tuning (RX 9000)";
+    if vendor != 0x1002 {
+        return None;
+    }
+    if !rdna4 {
+        return Some(Check::new(
+            "memtuning",
+            title,
+            Status::Info,
+            "Off: it is on by default for RX 9000 (RDNA 4) cards only. To try it, add LARP_SMART_TRIM=1 and LARP_VIEW_RESIDENCY=1 to the custom environment variables.",
+        ));
+    }
+    let on = |v: &str| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true");
+    let off = crate::hardware::RDNA4_MEMORY_ENV.iter().any(|(key, _)| set(key).is_some_and(|v| !on(&v)));
+    Some(if !off {
+        Check::new(
+            "memtuning",
+            title,
+            Status::Ok,
+            "On: kept textures are trimmed in steps with small ones kept last, and textures unseen for a second are dropped early (LARP_SMART_TRIM, LARP_VIEW_RESIDENCY).",
+        )
+    } else {
+        Check::new(
+            "memtuning",
+            title,
+            Status::Info,
+            "Turned off in your environment variables (LARP_SMART_TRIM or LARP_VIEW_RESIDENCY set to 0). Remove that to use the RX 9000 default.",
+        )
+    })
+}
+
 fn check_driver(facts: &Facts) -> Option<Check> {
     if facts.vendor == 0x1002 {
         let title = "AMD Adrenalin driver";
@@ -446,7 +492,8 @@ fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
     if facts.adapters < 2 || !exe.is_file() {
         return None;
     }
-    let title = "GPU used by vodka.exe";
+    let zen5 = exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case(crate::cpu::ZEN5));
+    let title = if zen5 { "GPU used by vodka-znver5.exe" } else { "GPU used by vodka.exe" };
     Some(if gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2")) {
         Check::new("gpupref", title, Status::Ok, "Set to High performance.")
     } else {
@@ -510,7 +557,7 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
     dir.is_dir().then_some(dir)
 }
 
-/// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
+/// Audits `dir` for foreign shader-pack files (e.g. Victory or LarpCity packs
 /// mixed into VODKA's `shader-replace/`).
 pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     let mut audit = ShaderPackAudit::default();
@@ -575,7 +622,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
         let n = audit.foreign_files.len();
         let detail = if audit.has_victory_marker {
             format!(
-                "Found {n} foreign file(s) in shader-replace (Victory / ReVictory shader pack detected via .shader-pack-version). Foreign shader packs use a different layout and cause missing pipelines / a black 3D world."
+                "Found {n} foreign file(s) in shader-replace (Victory shader pack detected via .shader-pack-version). Foreign shader packs use a different layout and cause missing pipelines / a black 3D world."
             )
         } else if audit.foreign_dxil > 0 {
             format!(
@@ -1059,9 +1106,11 @@ fn check_cache_drive(cache_dir: &Path) -> Check {
 pub fn run_checks(config: &Config, root: &Path, base: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
-    let exe = &config.paths.larp_exe;
+    // (the program Play starts: the Zen 5 build when this CPU runs it)
+    let exe = &crate::cpu::game_exe(&config.paths.larp_exe, config.launch.cpu_optimized);
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
+    checks.extend(check_memory_tuning(&facts, &config.launch.custom_env));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
     checks.extend(check_nvprofile(&facts, exe, root));
@@ -1079,7 +1128,7 @@ pub fn run_checks(config: &Config, root: &Path, base: &Path, console: &str, text
 
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub fn apply(id: &str, config: &Config, root: &Path, base: &Path) -> Result<String> {
-    let exe = &config.paths.larp_exe;
+    let exe = &crate::cpu::game_exe(&config.paths.larp_exe, config.launch.cpu_optimized);
     match id {
         "pagefile" => {
             let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
@@ -1102,13 +1151,27 @@ pub fn apply(id: &str, config: &Config, root: &Path, base: &Path) -> Result<Stri
             }
         }
         "gpupref" => {
-            let status = command("reg.exe")
-                .args(["add", GPU_PREFS_KEY, "/v", &exe.to_string_lossy(), "/t", "REG_SZ", "/d", "GpuPreference=2;", "/f"])
-                .status()?;
-            if !status.success() {
-                bail!("Windows refused the GPU preference.");
+            // Both builds, so turning the Zen 5 build off or on keeps the preference.
+            let zen5 = config.paths.larp_exe.with_file_name(crate::cpu::ZEN5);
+            let mut programs = vec![config.paths.larp_exe.clone()];
+            if zen5.is_file() {
+                programs.push(zen5);
             }
-            Ok("vodka.exe now runs on the High performance GPU.".into())
+            let both = programs.len() > 1;
+            for program in programs {
+                let status = command("reg.exe")
+                    .args(["add", GPU_PREFS_KEY, "/v", &program.to_string_lossy(), "/t", "REG_SZ", "/d", "GpuPreference=2;", "/f"])
+                    .status()?;
+                if !status.success() {
+                    bail!("Windows refused the GPU preference.");
+                }
+            }
+            Ok(if both {
+                "vodka.exe and vodka-znver5.exe now run on the High performance GPU."
+            } else {
+                "vodka.exe now runs on the High performance GPU."
+            }
+            .into())
         }
         "defender" => {
             let targets = defender_target_paths(&config.paths.cache_dir, facts().vendor == 0x1002);
@@ -1278,6 +1341,19 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_tuning_is_on_for_rdna4_unless_set_off() {
+        assert!(memory_tuning(0x10de, false, |_| None).is_none());
+        let other = memory_tuning(0x1002, false, |_| None).unwrap();
+        assert_eq!(other.status, Status::Info);
+        let on = memory_tuning(0x1002, true, |_| None).unwrap();
+        assert_eq!((on.id, on.status), ("memtuning", Status::Ok));
+        let on = memory_tuning(0x1002, true, |_| Some("1".into())).unwrap();
+        assert_eq!(on.status, Status::Ok);
+        let off = memory_tuning(0x1002, true, |k| (k == "LARP_VIEW_RESIDENCY").then(|| "0".into())).unwrap();
+        assert_eq!(off.status, Status::Info);
+    }
 
     #[test]
     fn presets_follow_vram() {

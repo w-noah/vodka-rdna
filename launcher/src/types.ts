@@ -39,7 +39,7 @@ export interface LaunchOptions {
   cardBudget: number | null
   keptMipsMb: number | null
   ultimateEdition: boolean
-  viceCityPack: boolean
+  addOnPack: boolean
   dlssPreset: string
   dlssInt8: string
   rt: string
@@ -65,6 +65,7 @@ export interface LaunchOptions {
   useMfgUnlocker: boolean
   mfgUnlocker: string
   diagnosticMode: boolean
+  cpuOptimized: boolean
   graphicsPreset: string
   graphicsOverride: boolean
   customEnv: Values
@@ -181,6 +182,8 @@ export interface UpdateProgress {
 export interface Hardware {
   gpu: string | null
   vendorId: number | null
+  /** An AMD RX 9000 (RDNA 4) card: the memory tuning is on by default. */
+  rdna4: boolean
   vramBytes: number | null
   ramBytes: number | null
   amdDriver: string | null
@@ -188,7 +191,21 @@ export interface Hardware {
   minAmdDriver: string
   maxPreset: string
   logicalCores: number
+  cpu: CpuInfo
   os: string
+}
+
+/** The CPU as the game sizes its compile workers by (`larp_core::cpu`). */
+export interface CpuInfo {
+  name: string | null
+  /** Core design (`Zen4`, `AlderLake`, `Unknown`). */
+  arch: string
+  pCores: number
+  eCores: number
+  threads: number
+  /** Throughput in Zen 3 core equivalents. */
+  compute: number
+  tier: 'low' | 'mid' | 'high' | 'enthusiast'
 }
 
 export interface ProcessStatus {

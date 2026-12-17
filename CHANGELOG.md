@@ -1,8 +1,57 @@
 # Changelog
 
-## 1.4.1-pre.4-ds.1 — DualSense Parity 保持 parity 1.3（上游 v1.4.1-pre.3 / pre.4 全量并入）
+## 1.4.2-pre.2-ds.1 — DualSense Parity 保持 parity 1.3（上游 v1.4.2-pre.2 全量并入）
 
-> 本 fork 版 **1.4.1-pre.4-ds.1**：上游 v1.4.1-pre.3 / pre.4 全量并入，DualSense Parity 保持 parity 1.3（SDL 独占手柄、扳机/灯条/扬声器/PadHaptics、R2 notch、自适应限速、PS5 震动曲线、引擎触觉、触摸板地图手势）不变。
+> 本 fork 版 **1.4.2-pre.2-ds.1**：上游 v1.4.1 正式版至 v1.4.2-pre.2 全量并入（CPU 规模编译线程、jaxe 分支内存优化、RX 9000 显存调优等），DualSense Parity 保持 parity 1.3（SDL 独占手柄、扳机/灯条/扬声器/PadHaptics、R2 notch、自适应限速、PS5 震动曲线、引擎触觉、触摸板地图手势）不变。
+
+## 1.4.2-pre.2 — CPU-sized compile workers, launcher CPU display, memory savings from the jaxe fork, RX 9000 memory tuning
+
+Everything merged into main after 1.4.2-pre.1.
+
+- **Compile workers sized by CPU model (#236)**: a new CPU profile (`larp_core::cpu`) reads the CPU's vendor, family and model, core design (Zen 1 to Zen 5, Intel Skylake to Arrow Lake), performance and efficiency cores and SMT (`GetLogicalProcessorInformationEx`), and rates its compute in Zen 3 core equivalents. Pipeline workers (while the game runs, at the start menu, and in play) and `prepare-shaders` / `translate` threads now come from it instead of the logical processor count alone:
+  - A hybrid Intel CPU leaves 4 performance-core threads to the game and compiles on the rest.
+  - In play, background compiles are capped by compute (1 to 4; 2 on a 6-core Zen 3, as before), with one more on a hybrid with 4 or more efficiency cores.
+  - Shader preparation uses every thread on a CPU fast enough per core, three quarters on an older one.
+  - Every count stays at 24 or fewer; the RAM cap (#239) and the limit of 8 on AMD cards still apply.
+  - A CPU it does not recognise keeps the old counts, and `LARP_CPU_PROFILE=off` forces them. `LARP_IN_WORLD_PIPELINE_WORKERS` and `LARP_PIPELINE_WORKERS` still override.
+- **Launcher shows the CPU (#236)**: Play shows the CPU model, its compute class (entry-level, mid-range, high-end or enthusiast) and figure beside the GPU, with the core design and P/E cores in the tooltip, and the session log records them. Simplified and Traditional Chinese labels.
+- **Memory savings from the jaxe fork (#233)**:
+  - **Packed small copies** on AMD cards with under 17 GiB budget: copies of 192 KiB or less go four to a 256 KiB heap instead of one committed buffer each (`LARP_PACK_COPIES=1/0`).
+  - **Residency priorities**: under VRAM pressure Windows evicts streamed textures and upload memory first, render targets and UAV buffers last (`LARP_RESIDENCY_PRIORITY=0` turns it off).
+  - Alias-pool host copies share memory on cards up to 16 GB (was 10 GB).
+  - The pager no longer scales down categories of 64 MiB or less (that stopped the map from finishing loading), and on cards under 10 GB its automatic target stays at a quarter of the card's memory or more (at most 1536 MiB).
+  - **Memory saver** on PCs with 24 GiB of RAM or less: idle loose copies are let go after 5 s / 3 s instead of 10 s / 5 s (`LARP_MEMORY_SAVER=1/0`).
+  - **BCPack decoded in 256-block strips** into a fixed 8 KiB buffer, no longer the whole mip's records (1.5–2× its size). Output is byte-identical; the decoded-texture cache rebuilds once.
+- **Tiered kept-mip store (#233, opt-in)**: `LARP_SMART_TRIM=1` frees at most max(heaps/4, 256 MiB) per trim and drops textures of 256 KiB or less last; `LARP_VIEW_RESIDENCY=1` drops fine textures unseen for 60 frames while keeping coarse bands, probe and small textures. With both off the store behaves as before.
+- **RX 9000 memory tuning on by default (#233)**: on an RDNA 4 card, Play sets `LARP_SMART_TRIM=1` and `LARP_VIEW_RESIDENCY=1`; the player's own environment or custom variables still win. PC Setup has a "Memory tuning (RX 9000)" row.
+
+## 1.4.2-pre.1 — Zen 5 build, cache-v06 packfiles, VRAM paging-stall guards, menu input during startup compile, Photo Mode screenshots
+
+Everything merged into main after 1.4.1.
+
+- **Zen 5 build (#207)**: the release now carries `vodka-znver5.exe` (`-C target-cpu=znver5`, AVX-512) beside `vodka.exe` (`x86-64-v3`). The launcher starts it only on an AMD family 1Ah or later CPU that has every feature `znver5` needs, with OS support; Intel, Zen 4 and a Zen 5 with AVX-512 off get `vodka.exe`. **Settings → Advanced → Zen 5 Optimized Build** (on by default) turns it off. Shader preparation, PC Setup, the GPU preference fix and bug reports use the program Play starts. The updater stops cleanly before writing anything while either build runs.
+- **cache-v06 packfiles (#217)**: translated shaders and pipeline blobs are stored in two files per store (`shaders/shaders.{data,index}`, `blobs/blobs.{data,index}`) instead of tens of thousands of loose files, so starts no longer list or open every file and an antivirus scans far fewer. Old loose entries are taken in once by a background thread, and until that finishes a lookup still reads the loose file, so the first start after updating does not recompile. Data is synced before the index names it, a torn or damaged record is cut off or remade, and a second process (the launcher preparing shaders while the game runs) opens the packs read-only. A put never waits for a disk sync. `LARP_CACHE_PACK=0` keeps the old file-per-entry layout.
+- **VRAM paging stalls on 8–10 GB cards (#213, #214)**:
+  - Waits for a texture to be paged into VRAM now go in 50 ms beats, end on device removal, and are counted and logged as paging stalls. On a card at or past its target, a stall raises the streaming pressure at once and the next sweep releases every empty card heap (`LARP_PAGING_SHED=0` turns this off). The trim is done at frame start, outside the wait's locks.
+  - A panic in a texture read worker no longer leaves later textures waiting forever: the read is marked done with no copy, and the drain warns past 2 s.
+  - Over the card's target, fragmented streaming heaps are compacted from 192 MiB of slack (was 384 MiB) with the default 128 MiB block, and a scan that moves nothing waits eight frames before the next.
+- **Warm-start preload capped by card memory (f48ed069)**: preloaded pipelines stop once the card's use passes six tenths of its budget; the rest load on demand. After long sessions this kept 8–12 GB cards from moving the world into system memory and losing the device (`0x887A0006`) when FSR frame generation started on a warm start. The launcher's safe-next-start marker is now taken when Play reads it, so one safe start no longer keeps frame generation off on every later start.
+- **Menu input during startup compilation (#193)**: the first menu takes controller, keyboard and mouse input while pipelines compile, when the render-phase wait is installed (the world still waits for its pipelines). Ported from VODKA v0.6.3. `LARP_MENU_INPUT_HOLD=1` restores the old hold.
+- **Bounded GPU constant buffer pool (#173)**: small constant copies start in 256 KiB slabs, and unused slabs are shared across command lists once their GPU work is finished, with at most 32 MiB kept spare. Adapted from [VODKA v0.7.2](https://github.com/skuza-oss/vodka/commit/60e4ffd275b137d62f52967b6cead63df72a98d3).
+- **Photo Mode screenshots (#175)**: taking a picture saves the next presented frame as a full-size PNG in `Pictures\VODKA Screenshots`, without the layer's overlay, instead of "Screenshot not saved". 8-bit (SDR) frames only for now.
+- **XeSS frame generation on Auto (#212)**: XeSS frame generation counts as present only when `libxess_fg.dll` and `libxell.dll` are actually in the XeSS folder, so Auto no longer picks it on a machine without the files.
+- **FSR Ray Regeneration probe (#208)**: with `LARP_RAYREGEN=1` the start loads AMD's denoiser (`amd_fidelityfx_denoiser_dx12.dll`), creates a test context and logs whether it runs on this card (RDNA 4 only). Nothing is denoised yet.
+- **Other**: the second owned add-on toggle is now "Add-on Pack" and starts off once (the old setting is not carried over); remaining game-specific names removed from the code and docs; four tests that failed on Windows dev machines fixed; CI also sweeps fork PRs for review.
+
+## 1.4.1 — RT hang fixes, 8–10 GB VRAM paging, weapon-draw stutter fix, FSR/XeSS frame generation, hardware presets, Mods/Script Hooks and Diagnostic Mode
+
+The release build of 1.4.1-pre.4: the same code, with the launcher at version 1.4.1. It brings together everything in 1.4.1-pre.1 to 1.4.1-pre.4 below:
+
+- **Ray tracing**: no more random RT page-fault hangs (`0x887A0006`) or first-frame AMD RT build hangs; warm-start Frame 0 `STATUS_NO_MEMORY` crashes are guarded by a low-4 GiB address reservation (pre.1).
+- **8–10 GB cards**: texture streaming can shed more VRAM when over the OS budget, and slab and idle heaps are trimmed sooner, so over-budget slideshows and multi-second hitches recover (pre.1).
+- **RDNA 2/3 shader and upscaler fixes**, FSR frame generation HUD-less 4-frame ring, FSR/XeSS improvements, hardware-gated graphics presets, Mods & Script Hooks manager, automatic shader sync, Diagnostic Mode with crash minidumps (pre.2).
+- **No green frame after skipped intro movies**, Auto picks XeSS frame generation on AMD, FSR frame generation pauses at speed, and demand-boosted list translators (pre.3).
+- **No stutter when drawing a weapon in gunfights**, striped view locks on by default, and an optional indirect mesh guard for RX 7900 XT hangs (pre.4).
 
 ## 1.4.1-pre.4 — Weapon-draw stutter fix in gunfights and an indirect mesh guard
 
@@ -41,12 +90,7 @@
   - **PC Setup & Pipeline defaults**: adds Windows Defender exclusion check/apply and cache drive storage-tier detection (NVMe / SATA / HDD); enables `lazy_pipelines` by default and adds configurable `pipeline_workers`.
   - **Controls default & presets**: defaults keyboard bindings to Classic with one-click switching to Standard, adds fallback save paths for `bindings.ini`, and updates Chinese/English F10 menu and launcher translations.
 
-另外本 fork：装包后（含启动器内更新）不再清着色器/管线缓存，也不再排队重编，第一次 Play 不必先做一遍 Prepare Shaders。
-
-## 1.4.1-pre.1-ds.1 — 上游 v1.4.1-pre.1 全线并入：RT 卡死/显存超预算修复 + DualSense Parity 1.3
-
-与上游 v1.4.1-pre.1 同源，DualSense 补丁与 1.4.1 一致。上游修复：
-
+## 1.4.1-pre.1 — RT crash/hang fixes, warm-start 32-bit VA guard, 8–10 GB VRAM paging fixes, and performance/controls updates
 
 - **Fix random RT GPU page-fault hangs (`0x887A0006`) on Series X / high-FPS runs (#30, #84, #43, #42, #33)**: defer in-place TLAS `HEAP_SLOTS` hold swaps (`SwapShown`) until the rebuilding command list completes on the GPU, keep `prev_holds`/`prev_span` alive while a rebuild is pending, and hold replaced/evicted `Structure`s from `put()`/`gone()` on the command list so BLAS heaps are never freed while still traced.
 - **Fix deterministic first-frame AMD RT build hangs (`0x887A0006`, #84)**: restore global UAV barriers before RT index/position decoders, on `InstanceWait::PriorWork`, before AS builds when no prep pass preceded them, and after AS builds when `title_scratch` is used, preventing AMD's strict scoped-barrier execution from racing on title vertex/instance/scratch buffers.
@@ -60,14 +104,6 @@
   - Launcher Custom Environment Variables UI and diagnostic presets (#82).
   - Auto-enabled `GPU_UPLOAD` direct fed heap, task-graph join wakeup, adaptive wait polling (#79), and DirectStorage adaptive staging / sharded texevent pool (#80).
 
-## 1.4.1 — DualSense PS5 Parity 1.3 全量移植，手柄扬声器与触觉修复
-
-- **DualSense 支持整包换成 `Chris346logo/dualsense-ps5-parity` 1.3**：`gameinput/dualsense/`（haptics、speaker、trigger、notch、limiter、rumble、vehicle、watch）按原版逐字节放入，`sdl.rs` 换成 parity 版，手柄由 SDL 独占并并行发送 `SDL_SendGamepadEffect`。
-- **手柄扬声器**：接上 PS5 的 `Pad` 混音组与 selector 6，电话、来电、警用电台走 DualSense 扬声器。
-- **触觉**：读游戏侧 `Haptics_PS5_Gain`（+20 dB，PC 为 +14 dB），播放端不再叠加 `DEFAULT_GAIN_DB`，并加 1.3 kHz Kaiser 窗 sinc 低通（385 抽头，48 kHz），消除持续嗡嗡的乱震。
-- **扳机与灯条**：直接读 pad class apply 的 PS5 效果对象，自适应扳机、R2 notch、灯条与 PS5 逐字节一致；自适应限速与车辆引擎触觉照常。
-- **启动器**：更新源改为本 fork 的 Releases（`vodka-rdna-win64.zip` + `SHA256SUMS.txt`），`v*` 标签自动构建并发布。
-- **注意**：本版起启动器设置页的「自适应扳机 / 扳机强度 / 灯条 / 触觉反馈」四个开关与 F10「手柄触觉强度」不再生效（由 parity 接管），触摸板手势只剩「点击 = 地图」。
 ## 1.4.0 — RX 9000 hang fix, safe AMD Fast-FP recovery, launcher bindings fix, even pacing, and Chinese F10 menu
 
 - **RX 9000 (RDNA 4) no longer hangs on the first world frame (#76)**: full fast float math (`FAST_FP` `0x1f`, `FAST_MUL_LEGACY`) stays on by default on RX 9070 XT / 9070 / 9060 XT (Navi 48 `0x7550`–`0x755F`, Navi 44 `0x7590`–`0x759F`), fixing the `Gather_Classified_0` (`c7feccae4e01e454`, `0x887A0006`) hang (#65, #56, #60, #61, #67, #70–#73) and dark squares on sky edges (#58). `LARP_AMD_FAST_FP=1` forces full fast math on any AMD card; `LARP_AMD_FAST_FP=0` forces NaN/Inf-safe math on any AMD card, RDNA 4 included.
@@ -143,7 +179,7 @@
 - **No dark outlines above trees** (larp PR #3535; on for AMD except RX 6000).
 - **Frame generation**: no more 5 fps lock (Anti-Lag 2 pauses while frame generation runs); no crash in AMD's frame generation library after a GPU reset.
 - **Ultrawide**: 5120x1440, 3840x1600, 3440x1440 and 2560x1080 in the Resolution list; the Ultrawide toggle no longer crashes at start.
-- AMD stability fixes from ReVictory-RDNA3 (sparse unmaps after copies, barrier scopes, ray-tracing index sizes). Contributions: FSR FG version choice (#6), even frame pacing (#7), RT dispatch guard (#8), all opt-in.
+- AMD stability fixes (sparse unmaps after copies, barrier scopes, ray-tracing index sizes). Contributions: FSR FG version choice (#6), even frame pacing (#7), RT dispatch guard (#8), all opt-in.
 
 ## 1.1.0 — AMD Anti-Lag 2
 

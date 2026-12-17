@@ -19,22 +19,109 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::pack::Found;
+use larp_pipeline::{Cache, CacheKey, Converter, Pack};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+/// cache-v06: the translations in `shaders.data` and `shaders.index` in the
+/// cache folder (`larp_pipeline::pack`). The loose files of [`CACHE`] are
+/// read only until they are taken in.
+static PACK: OnceLock<Pack> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
+    match Cache::open(dir.clone()) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+        Err(e) => {
+            tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh");
+            return;
+        }
+    }
+    if !crate::perf_flags::cache_pack() {
+        return;
+    }
+    match Pack::open(&dir, "shaders") {
+        Ok(pack) => {
+            tracing::info!(
+                entries = pack.len(),
+                writable = pack.writable(),
+                dead_mb = pack.dead_bytes() >> 20,
+                "shader cache: cache-v06 pack opened (read-only while another process writes it; LARP_CACHE_PACK=0 \
+                 keeps a file per translation)"
+            );
+            let writable = pack.writable();
+            let import = writable && !pack.imported();
+            if PACK.set(pack).is_ok() && writable {
+                // Translations are put on title threads, which never wait
+                // for a disk sync: this thread makes them durable.
+                let flusher = std::thread::Builder::new().name("larp-shader-flush".into()).spawn(|| {
+                    let Some(pack) = PACK.get() else { return };
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        if pack.flush_due() {
+                            flush();
+                        }
+                    }
+                });
+                if let Err(e) = flusher {
+                    tracing::warn!(error = %e, "shader cache: the flush thread did not start; translations are made durable at the end");
+                }
+            }
+            if import {
+                // The loose entries of earlier builds, taken in behind the
+                // run: until it is done a lookup the pack misses reads them.
+                let spawned = std::thread::Builder::new().name("larp-shader-import".into()).spawn(move || {
+                    let Some(pack) = PACK.get() else { return };
+                    let began = std::time::Instant::now();
+                    match pack.import_loose(&dir, loose_key, |bytes| decode(&bytes).is_some().then_some(bytes)) {
+                        Ok(r) => tracing::info!(
+                            taken = r.taken,
+                            mb = r.bytes >> 20,
+                            present = r.present,
+                            left_out = r.left_out,
+                            ms = began.elapsed().as_millis() as u64,
+                            "shader cache: earlier loose translations taken into the cache-v06 pack (the loose files stay)"
+                        ),
+                        Err(e) => tracing::warn!(error = %e, "shader cache: earlier loose translations not taken in; they are read as they are needed"),
+                    }
+                });
+                if let Err(e) = spawned {
+                    tracing::warn!(error = %e, "shader cache: the import thread did not start; loose translations are read as they are needed");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "shader cache: cache-v06 pack cannot be opened; translations are kept as loose files"),
+    }
+}
+
+/// The key of a loose entry `<2 hex digits>/<62 hex digits>`.
+fn loose_key(prefix: &str, rest: &str) -> Option<larp_pipeline::pack::Key> {
+    let hex = [prefix.as_bytes(), rest.as_bytes()].concat();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (byte, pair) in key.iter_mut().zip(hex.chunks_exact(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(key)
+}
+
+/// Makes the translations kept since the last flush durable (the end of a
+/// run or of `prepare-shaders`); a run that ends without it translates
+/// those again.
+pub fn flush() {
+    if let Some(pack) = PACK.get()
+        && let Err(e) = pack.flush()
+    {
+        tracing::warn!(error = %e, "shader cache: the last translations were not made durable");
     }
 }
 
@@ -465,6 +552,9 @@ fn cached(
         translate,
         ran: AtomicBool::new(false),
     };
+    if let Some(pack) = PACK.get() {
+        return cached_in_pack(pack, cache, &converter, &input);
+    }
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
@@ -488,6 +578,64 @@ fn cached(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
+}
+
+/// [`cached`] with the cache-v06 pack: its entry, else (until they are taken
+/// in) the loose file of an earlier build, else a translation, kept in the
+/// pack. An entry that does not decode is taken out and translated again.
+fn cached_in_pack<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync>(
+    pack: &Pack,
+    loose: &Cache,
+    converter: &Translate<F>,
+    input: &[u8],
+) -> Result<HostShader, String> {
+    let key = CacheKey::new(converter, input);
+    let k = *key.as_bytes();
+    let found = {
+        let _zone = larp_tracy::zone!("shader cache: read");
+        pack.get(&k)
+    };
+    match found {
+        Found::Entry(bytes) => {
+            if let Some(shader) = decode(&bytes) {
+                HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(shader);
+            }
+            tracing::debug!("shader cache: pack entry unreadable, translated again");
+            let _ = pack.remove(&k);
+        }
+        Found::Damaged => {
+            tracing::debug!("shader cache: pack entry damaged, translated again");
+            let _ = pack.remove(&k);
+        }
+        Found::Absent => {}
+    }
+    if !pack.imported()
+        && let Some((bytes, shader)) =
+            std::fs::read(loose.path_for(&key)).ok().and_then(|b| decode(&b).map(|s| (b, s)))
+    {
+        keep(pack, &k, &bytes);
+        HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(shader);
+    }
+    let shader = (converter.translate)(&input[KEYED..])?;
+    let bytes = {
+        let _zone = larp_tracy::zone!("shader cache: encode");
+        encode(&shader)
+    };
+    keep(pack, &k, &bytes);
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    Ok(shader)
+}
+
+/// Puts a translation in the pack (a read-only pack keeps nothing).
+fn keep(pack: &Pack, key: &larp_pipeline::pack::Key, bytes: &[u8]) {
+    if let Err(e) = pack.put(key, bytes) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(error = %e, "shader cache: a translation was not kept in the pack (said once)");
+        }
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -707,6 +855,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loose_entrys_path_gives_back_its_key() {
+        // The loose store's own path for a key, split as `Cache::path_for` does.
+        let key = blake3::hash(b"a translation's key");
+        let hex = key.to_hex();
+        assert_eq!(loose_key(&hex[..2], &hex[2..]), Some(*key.as_bytes()));
+        assert_eq!(loose_key(&hex[..2], &hex[3..]), None, "short");
+        assert_eq!(loose_key("zz", &hex[2..]), None, "not hex");
+    }
 
     #[test]
     fn only_a_stripped_program_gets_a_key_of_its_own() {

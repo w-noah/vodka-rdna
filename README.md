@@ -70,7 +70,7 @@ No frame took longer than 30 ms in any round. These figures are not comparable w
 VODKA never checked for an AMD card, so none of the workarounds larp's AMD builds carry were in it, and one of its own changes crashed AMD's driver.
 
 - **The shader-compile crash** (`amdxc64.dll+0xe8f875`, every start). VODKA v0.4.7 gave every loaded view's size query a handle of its own. AMD's compiler crashed on three ray tracing resolve shaders built that way. Now only a buffer's size query gets one, as larp has it.
-- **AMD workarounds, on when the card is AMD's** (from larp's AMD builds and [ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3)):
+- **AMD workarounds, on when the card is AMD's** (from larp's AMD builds):
   - fences before the ray tracing structure builder's atomics (`LARP_BVH_FENCES`);
   - uniform descriptor indices read from the first lane in pixel shaders (`LARP_HEAP_FIRST_LANE`);
   - coherent UAVs across group barriers (`LARP_COHERENT_VIEWS`);
@@ -92,7 +92,7 @@ For hangs inside indirect mesh draws (seen on RX 7900 XT), set `$env:LARP_GUARD_
 ## Requirements
 
 - **An AMD Radeon card** with Direct3D 12, Shader Model 6.6 and hardware ray tracing. Tested on an RX 7900 XTX only. On NVIDIA, use [VODKA](https://github.com/skuza-oss/vodka) itself.
-- Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2.
+- Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2. On an AMD Zen 5 CPU (Ryzen 9000) the launcher starts `vodka-znver5.exe`, built for it with AVX-512; Settings → Advanced → Zen 5 Optimized Build turns that off.
 - Microsoft Direct3D 12 Agility SDK 1.620.2 beside the executable, and AMD FidelityFX for FSR.
 - Your own copy of the Xbox Series version of the game.
 
@@ -287,7 +287,7 @@ Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and
 .\scripts\build-release.ps1
 ```
 
-The script builds `vodka.exe` with `-C target-cpu=x86-64-v3`, and writes `dist\vodka-rdna-win64`, its ZIP, and `dist\SHA256SUMS.txt`. The replacement shaders are not part of it: `scripts\shader-pack.sha256` lists VODKA v0.6.1's, which the launcher and `play.ps1` download. Use `-TargetDir` to choose the Cargo output location or `-SkipBuild` to repackage an existing compatible release build. To run a source build, extract the resulting ZIP outside the checkout and follow the quick start.
+The script builds `vodka.exe` with `-C target-cpu=x86-64-v3` and `vodka-znver5.exe` with `-C target-cpu=znver5` (in `<TargetDir>\znver5`; `-NoZen5` leaves it out), and writes `dist\vodka-rdna-win64`, its ZIP, and `dist\SHA256SUMS.txt`. The replacement shaders are not part of it: `scripts\shader-pack.sha256` lists VODKA v0.6.1's, which the launcher and `play.ps1` download. Use `-TargetDir` to choose the Cargo output location or `-SkipBuild` to repackage an existing compatible release build. To run a source build, extract the resulting ZIP outside the checkout and follow the quick start.
 
 For a launcher build, install Node.js, pnpm, and WebView2. In `launcher\`, run `pnpm install` and `pnpm tauri build`. The packager bundles the launcher as `vodka-launcher.exe` when available.
 
@@ -296,7 +296,7 @@ For a launcher build, install Node.js, pnpm, and WebView2. In `launcher\`, run `
 vodka-rdna is licensed under **GPL-3.0-or-later**, as VODKA is. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
 
 - **VODKA**, by skuza and contributors, is what this fork is: everything here but the AMD changes above is theirs. [skuza-oss/vodka](https://github.com/skuza-oss/vodka).
-- **larpcity/larp**'s AMD builds, **iceboerg00/larp-amd** and **ReVictory-RDNA3** provided the AMD workarounds ported here. [larpcity/larp](https://github.com/larpcity/larp), [ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3).
+- **larpcity/larp**'s AMD builds and **iceboerg00/larp-amd** provided the AMD workarounds ported here. [larpcity/larp](https://github.com/larpcity/larp).
 - **VIctory**, by Marvisak and contributors, provides the original Xbox Series compatibility layer. [VIctory](https://github.com/Marvisak/VIctory).
 - **XCL**, by ivall and contributors, served as a reference for title behavior. The resulting fixes were written in VIctory's code. [XCL](https://github.com/ivall/xcl).
 - **Darner**, by TrustNo1 and contributors, provided mouse and keyboard bindings, 1:1 mouse look, map and menu hooks, and post-processing shader/hook strips (`depth_of_field`, `vignette`, `aim_vignette`, `dark_edges`, originally by way of VIda and ZiZc3's VI-Patch) ported from `v2026.12.04.01`. Darner also provided the benchmark baseline.

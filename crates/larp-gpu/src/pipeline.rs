@@ -1204,10 +1204,68 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
-/// Whether the title is kept at its menu while its pipelines are made
-/// (`make::holding_input`).
+// Set once, before title code starts, only for builds with a verified loading
+// barrier. An unknown build or a failed hook retains the original menu hold.
+static PHASE_WAIT_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LARP_MENU_INPUT_HOLD=1` keeps the original menu hold even with a
+/// working loading barrier. Read once; runtime-only (`manifest::RUNTIME_ONLY`).
+fn menu_input_hold_forced() -> bool {
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    *FORCED.get_or_init(|| hold_requested(std::env::var("LARP_MENU_INPUT_HOLD").ok().as_deref()))
+}
+
+fn hold_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Records that the render-phase loading barrier is in place, so the menu
+/// no longer has to be held. Returns whether menu input is now allowed
+/// during startup (false with `LARP_MENU_INPUT_HOLD`).
+pub fn render_phase_wait_installed() -> bool {
+    if menu_input_hold_forced() {
+        return false;
+    }
+    PHASE_WAIT_INSTALLED.store(true, std::sync::atomic::Ordering::Release);
+    true
+}
+
+fn gate_menu_input(startup: bool, phase_wait_installed: bool) -> bool {
+    startup && !phase_wait_installed
+}
+
+/// All keyboard, controller and mouse paths consult the same gate. Background
+/// compilation still uses its full startup worker pool until the queue drains.
 pub fn holding_input() -> bool {
-    make::holding_input()
+    gate_menu_input(make::startup_active(), PHASE_WAIT_INSTALLED.load(std::sync::atomic::Ordering::Acquire))
+}
+
+pub(crate) fn startup_active() -> bool {
+    make::startup_active()
+}
+
+#[cfg(test)]
+mod menu_input_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_working_render_phase_barrier_allows_input_during_startup() {
+        assert!(gate_menu_input(true, false));
+        assert!(!gate_menu_input(true, true));
+        for installed in [false, true] {
+            assert!(!gate_menu_input(false, installed));
+        }
+    }
+
+    #[test]
+    fn the_menu_input_hold_opt_out_reads_common_truthy_values() {
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert!(hold_requested(Some(on)), "{on}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no")] {
+            assert!(!hold_requested(off), "{off:?}");
+        }
+    }
 }
 
 /// Holds the calling title thread until every queued pipeline is made
@@ -1240,6 +1298,7 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    crate::shader_cache::flush();
     blobs::end();
     blobs::save_created();
 }

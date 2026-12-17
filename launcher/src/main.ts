@@ -261,6 +261,52 @@ function compactGpuName(gpu: string | null | undefined): string {
     .trim()
 }
 
+function compactCpuName(cpu: string | null | undefined): string {
+  if (!cpu) return hardware ? t('Unknown CPU') : 'Detecting…'
+  return cpu
+    .replace(/\(TM\)|\(R\)/g, '')
+    .replace(/\b\d+(th|st|nd|rd) Gen\s+/i, '')
+    .replace(/^AMD\s+/i, '')
+    .replace(/^Intel\s+(Core\s+)?/i, '')
+    .replace(/\s+(\d+|Eight|Six|Twelve|Sixteen)-Core Processor$/i, '')
+    .replace(/\s+Processor$/i, '')
+    .replace(/\s+(CPU\s+)?@\s*[\d.]+\s*GHz$/i, '')
+    .replace(/\s+w(ith|\/)\s+Radeon.*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+const CPU_TIER_LABELS: Record<string, string> = {
+  low: 'Entry-level',
+  mid: 'Mid-range',
+  high: 'High-end',
+  enthusiast: 'Enthusiast',
+}
+
+/** The Play facts entry for the CPU: name, compute class and figure; the
+ *  core design and layout in its tooltip. */
+function renderCpuFact(): string {
+  const cpu = hardware?.cpu
+  const name = compactCpuName(cpu?.name)
+  if (!cpu) {
+    return `<span class="fact-item"><span class="dot hollow"></span><span>${esc(name)}</span></span>`
+  }
+  const tier = t(CPU_TIER_LABELS[cpu.tier] ?? cpu.tier)
+  const label = `${name} · ${tier} · ${t('Compute {0}', cpu.compute.toFixed(1))}`
+  const cores = cpu.eCores > 0 ? `${cpu.pCores}P + ${cpu.eCores}E` : `${cpu.pCores}`
+  const title = [
+    cpu.name ?? t('Unknown CPU'),
+    t('Architecture: {0}', cpu.arch === 'Unknown' ? t('Not recognized') : cpu.arch),
+    t('{0} cores · {1} threads', cores, cpu.threads),
+    t('Compute {0} (Zen 3 core = 1.0); sizes pipeline and shader compile workers', cpu.compute.toFixed(1)),
+  ].join('\n')
+  return `
+    <span class="fact-item" title="${esc(title)}">
+      <span class="dot ${cpu.tier === 'low' ? 'warn' : 'ok'}"></span>
+      <span>${esc(label)}</span>
+    </span>`
+}
+
 /** What "Install All Missing" fetches (runtimes.rs install(): keep the two in step). DLSS, Streamline,
  *  MFG-Unlocker and XeSS are optional single installs on vodka-rdna. */
 const CORE_RUNTIME_IDS = new Set(['shaders', 'agility', 'sdl', 'fsr'])
@@ -1573,6 +1619,7 @@ function renderFactsBarInner(): string {
       <span class="dot ok"></span>
       <span>${esc(gpuLine)}</span>
     </span>
+    ${renderCpuFact()}
     <button type="button" class="fact-item clickable" data-jump-settings="game" title="${esc(config.paths.gameDir)}">
       ${icons.folder}
       <span>${esc(gameName)}</span>

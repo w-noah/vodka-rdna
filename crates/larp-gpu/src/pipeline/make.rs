@@ -1,7 +1,7 @@
 //! Host pipelines are made by workers, from the start on: every pipeline
 //! the list of an earlier run names ([`listed`], `super::created`) and
-//! every one the title creates is queued at once, and the title is kept at
-//! its menu until the queue is empty ([`holding_input`]), with the count
+//! every one the title creates is queued at once. Startup workers continue
+//! until the queue drains ([`startup_active`]), with the count
 //! across the top of the picture ([`progress`]). Translating a shader and
 //! the host driver's compile take from milliseconds to seconds each, and
 //! the title draws with any of its 84,000 pipelines with no word before:
@@ -1436,19 +1436,11 @@ fn listed() {
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title is kept at its menu ([`holding_input`]).
+/// Initial compilation stays in burst mode through the first uninterrupted
+/// empty interval, including when the player has already pressed Start.
 static HOLD: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title gets no input yet: from its first creation of a
-/// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
-/// with the listed pipelines queued. The title's menu shows and its world
-/// does not start; the menu's own first batch is created within 4 s of
-/// the first creation (58,003 graphics pipelines), far
-/// faster than the workers make it, so a queue that long empty has no
-/// more coming before a button is pressed. Held once: the pipelines the title creates
-/// later (the second batch of a first run, with no list; tens in play)
-/// are made beside the title.
-pub fn holding_input() -> bool {
+pub(super) fn startup_active() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
@@ -1823,13 +1815,14 @@ fn start(p: &Arc<Pending>, priority: u8) {
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// (`!bulk_building()`): by the CPU's compute ([`larp_core::cpu::Tuning::in_world`];
+/// MiniXS #501 — 2 on a 6C/12T Zen 3; `(logical / 6).clamp(1, 3)` on an unknown
+/// CPU), overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = larp_core::cpu::tuning().in_world;
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -1842,10 +1835,7 @@ fn in_world_worker_cap() -> usize {
 
 fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
-    })
+    *CAP.get_or_init(|| larp_core::cpu::tuning().in_world_requested.max(in_world_worker_cap()))
 }
 
 /// Whether burst worker `index` leaves once the startup menu hold ends
@@ -1859,7 +1849,7 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
     let cap = in_world_worker_cap();
     let req_cap = in_world_requested_cap();
     loop {
-        if leaves(worker, steady, holding_input()) {
+        if leaves(worker, steady, startup_active()) {
             queue.done(worker);
             return None;
         }
@@ -2000,16 +1990,17 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
-/// Steady worker count: three quarters of logical processors, capped by RAM.
-fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    (logical * 3 / 4).clamp(2, 24).min(memory_cap(ram_gib)).max(2)
+/// Steady worker count: the CPU's ([`larp_core::cpu::Tuning::compile_steady`],
+/// three quarters of logical processors on an unknown CPU), capped by RAM.
+fn default_workers_for(cpu: &larp_core::cpu::Tuning, ram_gib: Option<u64>) -> usize {
+    cpu.compile_steady.min(memory_cap(ram_gib)).max(2)
 }
 
-/// Startup menu-hold burst worker count: up to 100% of logical processors
-/// (capped at 24 and by RAM) while the title waits at its menu; extra workers
-/// past `steady` exit once the hold ends (`larpcity/larp`).
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+/// Startup menu-hold burst worker count: every logical processor (capped at
+/// 24 and by RAM) while the title waits at its menu; extra workers past
+/// `steady` exit once the hold ends (`larpcity/larp`).
+fn hold_workers_for(cpu: &larp_core::cpu::Tuning, ram_gib: Option<u64>) -> usize {
+    cpu.compile_burst.min(memory_cap(ram_gib)).max(default_workers_for(cpu, ram_gib))
 }
 
 /// How many workers make pipelines: returns `(steady, while_held)`.
@@ -2032,7 +2023,10 @@ fn worker_count() -> (usize, usize) {
     };
     let (mut steady, mut while_held) = match asked {
         Some(n) => (n, n),
-        None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
+        None => {
+            let cpu = larp_core::cpu::tuning();
+            (default_workers_for(&cpu, ram_gib), hold_workers_for(&cpu, ram_gib))
+        }
     };
     // AMD's compiler (`amdxc64`) crashed with more at once (larp #208).
     if asked.is_none() && larp_shader::emit::host_is_amd() {
@@ -2380,7 +2374,7 @@ fn workers() -> bool {
                     let mut current_bulk = None;
                     sync_worker_priority(bulk_building(), &mut current_bulk);
                     loop {
-                        if leaves(i, steady, holding_input()) {
+                        if leaves(i, steady, startup_active()) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
@@ -2518,18 +2512,23 @@ mod tests {
 
     #[test]
     fn worker_counts_scale_with_cpu_and_ram() {
+        let generic = larp_core::cpu::Tuning::generic;
         // 16 GB PCs cap at 4 workers even on high-core CPUs.
-        assert_eq!(default_workers_for(16, Some(15)), 4);
-        assert_eq!(hold_workers_for(16, Some(15)), 4);
+        assert_eq!(default_workers_for(&generic(16), Some(15)), 4);
+        assert_eq!(hold_workers_for(&generic(16), Some(15)), 4);
         // 32 GB, 12-thread PC: capped at 8 workers (both steady and hold) to avoid RAM exhaustion (#239).
-        assert_eq!(default_workers_for(12, Some(31)), 8);
-        assert_eq!(hold_workers_for(12, Some(31)), 8);
+        assert_eq!(default_workers_for(&generic(12), Some(31)), 8);
+        assert_eq!(hold_workers_for(&generic(12), Some(31)), 8);
         // 64 GB, 16-thread PC: 12 steady, 16 during startup menu hold.
-        assert_eq!(default_workers_for(16, Some(63)), 12);
-        assert_eq!(hold_workers_for(16, Some(63)), 16);
+        assert_eq!(default_workers_for(&generic(16), Some(63)), 12);
+        assert_eq!(hold_workers_for(&generic(16), Some(63)), 16);
         // 128 GB, 32-thread PC: 24 steady and 24 hold.
-        assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(hold_workers_for(32, Some(127)), 24);
+        assert_eq!(default_workers_for(&generic(32), Some(127)), 24);
+        assert_eq!(hold_workers_for(&generic(32), Some(127)), 24);
+        // A tuned 8P+8E hybrid (24 threads) on 64 GB: 16 by RAM both ways.
+        let hybrid = larp_core::cpu::Tuning { compile_steady: 20, compile_burst: 24, in_world: 4, in_world_requested: 4, offline: 24 };
+        assert_eq!(default_workers_for(&hybrid, Some(63)), 16);
+        assert_eq!(hold_workers_for(&hybrid, Some(127)), 24);
         // Burst workers only exit once menu hold ends.
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));

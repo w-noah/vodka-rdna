@@ -308,7 +308,7 @@ static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> =
 static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How many host lists are kept idle now, for the card memory summary: each
-/// keeps its constants, budget and argument buffers (`Pool::Bind`).
+/// may keep its budget and argument buffers (`Pool::Bind`).
 pub(crate) fn idle_lists() -> usize {
     let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
     idle.0[0].len() + idle.0[1].len()

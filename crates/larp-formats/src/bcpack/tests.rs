@@ -30,18 +30,102 @@ fn bc7_dictionary_indices_line_up() {
     }
 }
 
+/// Collects the strips a lane decoder hands on into one record per block,
+/// as the decoder wrote them before it worked in strips.
+fn collect(
+    stride: usize,
+    records: &mut [u8],
+    decode: impl FnOnce(&mut [u8], &mut Sink<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut ring = vec![0u8; STRIP * stride];
+    let mut at = 0;
+    decode(&mut ring, &mut |strip| {
+        assert!(strip.len().is_multiple_of(stride) && strip.len() <= STRIP * stride);
+        records[at..at + strip.len()].copy_from_slice(strip);
+        at += strip.len();
+        Ok(())
+    })
+}
+
+fn lanes_all(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    fetch: impl FnMut(usize) -> Option<u8>,
+    records: &mut [u8],
+) -> Result<(), Error> {
+    collect(widths.len() * per, records, |ring, sink| lanes(t, widths, per, blocks, fetch, ring, sink))
+}
+
+fn lanes_decode_all(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    src: &[u8],
+    records: &mut [u8],
+) -> Result<(), Error> {
+    collect(widths.len() * per, records, |ring, sink| lanes_decode(t, widths, per, blocks, src, ring, sink))
+}
+
+/// # Safety
+/// The CPU has AVX2.
+#[cfg(target_arch = "x86_64")]
+unsafe fn lanes_avx2_all(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    src: &[u8],
+    records: &mut [u8],
+) -> Result<(), Error> {
+    // SAFETY: the caller checked AVX2.
+    collect(widths.len() * per, records, |ring, sink| unsafe {
+        simd::lanes_avx2(t, widths, per, blocks, src, ring, sink)
+    })
+}
+
+/// Blocks across strip edges are made with the history of the strips
+/// before: a stream decoded whole and strip by strip gives the same
+/// blocks, and every strip but the last is full.
 #[test]
-fn decode_reuses_thread_local_scratch() {
-    let tables = Tables::parse_with(BUILTIN, false).unwrap();
-    let src = [0u8; 4096];
-    let mut dst = vec![0u8; 16 * 16];
-    // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.
-    let _ = decode(7, &src, &mut dst, &tables);
-    let cap_first = RECORDS.with(|s| s.borrow().capacity());
-    assert!(cap_first >= 16 * 32);
-    let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
-    let cap_second = RECORDS.with(|s| s.borrow().capacity());
-    assert_eq!(cap_second, cap_first);
+fn strips_carry_the_history_across_their_edges() {
+    let t = Tables::builtin().unwrap();
+    for &bc in &[1u8, 3, 4, 5, 6, 7] {
+        let (block_sz, widths, per) = bc_params(bc);
+        let stride = widths.len() * per;
+        for &blocks in &[STRIP - 1, STRIP, STRIP + 1, 3 * STRIP + 17] {
+            let (src, _) = build_stream(&t, bc, blocks, 0x5157 ^ blocks as u64, 512, true);
+            let mut sizes = Vec::new();
+            let mut ring = vec![0u8; STRIP * stride];
+            let mut next = src.iter().copied();
+            lanes(&t, widths, per, blocks, |_| next.next(), &mut ring, &mut |s| {
+                sizes.push(s.len() / stride);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(sizes.iter().sum::<usize>(), blocks, "BC{bc} {blocks}");
+            assert!(sizes[..sizes.len() - 1].iter().all(|&n| n == STRIP), "BC{bc} {blocks}: {sizes:?}");
+            // Whole: all records first, then one stage over them.
+            let mut records = vec![0u8; blocks * stride];
+            lanes_all(&t, widths, per, blocks, { let mut n = src.iter().copied(); move |_| n.next() }, &mut records).unwrap();
+            let mut whole = vec![0u8; blocks * block_sz];
+            let (rs, os) = (records.chunks_exact(stride), whole.chunks_exact_mut(block_sz));
+            match bc {
+                1 => plain(rs, os, &t.bc1, &BC1, |s| bc1_residual(&t, s), bc1_pack, &mut History::new()),
+                3 => plain(rs, os, &t.bc3, &BC3, |s| bc3_residual(&t, s), bc3_pack, &mut History::new()),
+                4 => plain(rs, os, &t.bc4, &BC4, |s| bc4_residual(&t, s), bc4_pack, &mut History::new()),
+                5 => plain(rs, os, &t.bc5, &BC5, |s| bc5_residual(&t, s), bc5_pack, &mut History::new()),
+                6 => bc6(rs, os, &t.bc6, &mut History::new()),
+                _ => bc7(rs, os, &t, &mut History::new()),
+            }
+            .unwrap();
+            let mut stripped = vec![0u8; blocks * block_sz];
+            decode(bc, &src, &mut stripped, &t).unwrap();
+            assert_eq!(stripped, whole, "BC{bc} {blocks}");
+        }
+    }
 }
 
 struct Rng(u64);
@@ -148,7 +232,7 @@ fn encode_fragment(
     out
 }
 
-/// Interleave per-lane byte queues using the exact scalar `lanes()` schedule,
+/// Interleave per-lane byte queues using the exact scalar `lanes_all()` schedule,
 /// optionally checking decoded records against `expected`.
 fn interleave_lanes(
     t: &Tables,
@@ -160,7 +244,7 @@ fn interleave_lanes(
 ) -> Vec<u8> {
     let mut interleaved = Vec::new();
     let mut check = vec![0u8; blocks * widths.len() * per];
-    lanes(
+    lanes_all(
         t,
         widths,
         per,
@@ -322,10 +406,10 @@ fn verify_all_backends_lanes(
     let stride = widths.len() * per;
     let mut rec_scalar = vec![0xAAu8; blocks * stride];
     let mut next = src.iter().copied();
-    let res_scalar = lanes(t, widths, per, blocks, |_| next.next(), &mut rec_scalar);
+    let res_scalar = lanes_all(t, widths, per, blocks, |_| next.next(), &mut rec_scalar);
 
     let mut rec_dispatch = vec![0x77u8; blocks * stride];
-    let res_dispatch = lanes_decode(t, widths, per, blocks, src, &mut rec_dispatch);
+    let res_dispatch = lanes_decode_all(t, widths, per, blocks, src, &mut rec_dispatch);
     assert_eq!(
         res_dispatch, res_scalar,
         "{label}: lanes_decode result mismatch vs scalar"
@@ -340,7 +424,7 @@ fn verify_all_backends_lanes(
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         let mut rec_avx2 = vec![0x55u8; blocks * stride];
-        let res_avx2 = unsafe { simd::lanes_avx2(t, widths, per, blocks, src, &mut rec_avx2) };
+        let res_avx2 = unsafe { lanes_avx2_all(t, widths, per, blocks, src, &mut rec_avx2) };
         assert_eq!(
             res_avx2, res_scalar,
             "{label}: AVX2 result mismatch vs scalar"
@@ -663,7 +747,7 @@ fn bcpack_throughput_compare() {
             let sc_lanes_mbs = median_mbs(out_mb, 5, || {
                 for _ in 0..iters {
                     let mut next = src.iter().copied();
-                    lanes(&t, widths, per, blocks, |_| next.next(), &mut rec).unwrap();
+                    lanes_all(&t, widths, per, blocks, |_| next.next(), &mut rec).unwrap();
                     std::hint::black_box(&rec);
                 }
             });
@@ -673,7 +757,7 @@ fn bcpack_throughput_compare() {
                 {
                     median_mbs(out_mb, 5, || {
                         for _ in 0..iters {
-                            unsafe { simd::lanes_avx2(&t, widths, per, blocks, &src, &mut rec) }
+                            unsafe { lanes_avx2_all(&t, widths, per, blocks, &src, &mut rec) }
                                 .unwrap();
                             std::hint::black_box(&rec);
                         }

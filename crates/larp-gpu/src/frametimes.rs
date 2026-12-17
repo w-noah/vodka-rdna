@@ -1,4 +1,4 @@
-//! Every time between presents, for benchmarks (from ReVictory-RDNA3):
+//! Every time between presents, for benchmarks:
 //! `LARP_FRAMETIMES=<file>` appends one line per present, the microseconds
 //! since the one before, flushed every second, so a run that is killed
 //! loses at most its last second. Unset, one load a present.

@@ -155,7 +155,7 @@ impl Screenshot {
     }
 }
 
-/// `Grand Theft Auto VI` in the user's pictures folder.
+/// `VODKA Screenshots` in the user's pictures folder.
 fn screenshots_folder() -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
@@ -166,7 +166,7 @@ fn screenshots_folder() -> Option<std::path::PathBuf> {
         CoTaskMemFree(Some(path.0.cast()));
         text.ok()?
     };
-    let folder = std::path::Path::new(&pictures).join("Grand Theft Auto VI");
+    let folder = std::path::Path::new(&pictures).join("VODKA Screenshots");
     std::fs::create_dir_all(&folder).ok()?;
     Some(folder)
 }

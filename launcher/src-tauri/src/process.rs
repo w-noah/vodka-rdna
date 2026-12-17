@@ -156,7 +156,7 @@ fn sync_latest_og_shaders(config: &Config, root: &Path, output: &mut Output) -> 
 }
 
 /// Warns in the launcher console before Play / Prepare Shaders when foreign
-/// files (such as Victory/ReVictory or LarpCity shader packs) are mixed into
+/// files (such as Victory or LarpCity shader packs) are mixed into
 /// VODKA's `shader-replace/` folder.
 fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
     let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) else {
@@ -167,7 +167,7 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
         return;
     }
     let marker = if audit.has_victory_marker {
-        " (Victory / ReVictory shader pack detected)"
+        " (Victory shader pack detected)"
     } else {
         ""
     };
@@ -371,7 +371,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         !config::is_launcher_exe(&paths.larp_exe),
         "VODKA Executable is set to vodka-launcher.exe (the launcher itself). Select vodka.exe in Settings -> Game & Paths."
     );
-    let mut child = command(&paths.larp_exe);
+    // (the Zen 5 build when this CPU runs it: shaders are prepared and the
+    // game plays with the same program, whose hash names the pipeline cache)
+    let mut child = command(&crate::cpu::game_exe(&paths.larp_exe, config.launch.cpu_optimized));
     child.current_dir(root);
     child
         .stdin(Stdio::null())
@@ -562,7 +564,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
-        (launch.vice_city_pack, "9PLVSSH8849X"),
+        (launch.add_on_pack, "9PLVSSH8849X"),
     ]
     .into_iter()
     .filter_map(|(owned, id)| owned.then_some(id))
@@ -666,10 +668,28 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_SKIP_INTRO", "1");
         child.arg("-skipToIIS");
     }
+    // RX 9000 (RDNA 4): the memory tuning on by default (`hardware::RDNA4_MEMORY_ENV`).
+    // A value in the player's own environment is left as it is, and the
+    // custom environment variables below come after, so either wins.
+    if crate::hardware::detect().rdna4 {
+        for (key, value) in rdna4_defaults(|key| std::env::var_os(key).is_some()) {
+            child.env(key, value);
+        }
+    }
     for (key, value) in &launch.custom_env {
         child.env(key, value);
     }
     Ok(child)
+}
+
+/// The RDNA 4 memory defaults that `already_set` (the launcher's own
+/// environment) does not set.
+fn rdna4_defaults(already_set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
+    crate::hardware::RDNA4_MEMORY_ENV
+        .iter()
+        .copied()
+        .filter(|(key, _)| !already_set(key))
+        .collect()
 }
 
 fn progress(text: &str) -> Option<(u64, u64)> {
@@ -870,13 +890,19 @@ impl Runner {
             output.log_only(&format!(
                 "==================== SESSION START (unix={unix_now}) ====================\n\
                  launcher: {} (build {})\n\
-                 hardware: gpu={} (VRAM {}) | cores={} | os={}\n\
+                 hardware: gpu={} (VRAM {}) | cores={} | cpu={} ({}, {}P+{}E, compute {:.1}, {}) | os={}\n\
                  options: console={} res={} diag={} async_compute={} lazy_pipelines={} workers={} weather_fix={} mfg={}",
                 env!("CARGO_PKG_VERSION"),
                 env!("VODKA_BUILD_ID"),
                 hw.gpu.as_deref().unwrap_or("unknown"),
                 vram,
                 hw.logical_cores,
+                hw.cpu.name.as_deref().unwrap_or("unknown"),
+                hw.cpu.arch,
+                hw.cpu.p_cores,
+                hw.cpu.e_cores,
+                hw.cpu.compute,
+                hw.cpu.tier,
                 hw.os,
                 config.launch.console,
                 config.launch.resolution,
@@ -890,7 +916,8 @@ impl Runner {
             output.note(format!(
                 "{} • {}",
                 kind.label(),
-                config.paths.larp_exe.display()
+                // (the program prepare_command starts: the Zen 5 build when it runs here)
+                crate::cpu::game_exe(&config.paths.larp_exe, config.launch.cpu_optimized).display()
             ));
             if config.launch.diagnostic_mode {
                 output.note("Diagnostic Mode ON: LARP_LOG=info,larp=debug, LARP_D3D12_DRED=1, LARP_D3D12_DEBUG=1, LARP_STALL_S=10, RUST_BACKTRACE=full, minidumps enabled (expect lower FPS).");
@@ -1014,7 +1041,7 @@ impl Runner {
                 sync_latest_og_shaders(config, root, output)?;
                 ensure!(!self.active.lock().unwrap().cancelled, "Operation canceled");
                 warn_foreign_shaders(config, root, output);
-                ensure_nvprofile(&config.paths.larp_exe, root, output);
+                ensure_nvprofile(&crate::cpu::game_exe(&config.paths.larp_exe, config.launch.cpu_optimized), root, output);
                 let update_recompile = recompile_marker.is_file();
                 if update_recompile || first_start_prepare(root, &config.paths.cache_dir) {
                     self.prepare_before_play(
@@ -1048,7 +1075,7 @@ impl Runner {
             && !self.active.lock().unwrap().cancelled
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
-            if run_nvprofile_elevated(&config.paths.larp_exe, root) {
+            if run_nvprofile_elevated(&crate::cpu::game_exe(&config.paths.larp_exe, config.launch.cpu_optimized), root) {
                 let mut recheck = prepare_command(config, root, kind)?;
                 recheck.arg("nvprofile");
                 return self.execute(recheck, output, false);
@@ -1835,6 +1862,19 @@ mod tests {
         assert!(!check_version_change(&base, &cache, "1.3.6"));
         assert!(cache.join("shaders").join("a.bin").is_file());
         assert!(!base.join(UPDATE_RECOMPILE_MARKER).exists());
+    }
+
+    #[test]
+    fn rdna4_defaults_leave_what_the_player_set() {
+        assert_eq!(
+            super::rdna4_defaults(|_| false),
+            vec![("LARP_SMART_TRIM", "1"), ("LARP_VIEW_RESIDENCY", "1")]
+        );
+        assert_eq!(
+            super::rdna4_defaults(|key| key == "LARP_SMART_TRIM"),
+            vec![("LARP_VIEW_RESIDENCY", "1")]
+        );
+        assert!(super::rdna4_defaults(|_| true).is_empty());
     }
 
     #[test]

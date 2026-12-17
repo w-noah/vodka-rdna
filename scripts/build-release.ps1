@@ -11,6 +11,11 @@ disagree between the launcher manifests and CHANGELOG.md.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
+The game program is built twice: vodka.exe for any x86-64-v3 CPU, and vodka-znver5.exe for AMD
+Zen 5 (-C target-cpu=znver5, AVX-512), in <TargetDir>\znver5. The launcher starts the Zen 5 one
+only on a CPU that runs it.
+.PARAMETER NoZen5
+Leaves out vodka-znver5.exe (a quicker test package).
 .PARAMETER SkipBuild
 Packages existing builds. Both must carry a build ID of the current commit, from the same run
 of this script.
@@ -24,6 +29,7 @@ param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
+    [switch]$NoZen5,
     [switch]$AllowDirty,
     [switch]$Help
 )
@@ -147,9 +153,15 @@ if (-not $version -or @($versions.Values | Select-Object -Unique).Count -ne 1) {
 
 $exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
+# The Zen 5 build: its own target folder, so the two RUSTFLAGS never rebuild each other.
+$zen5TargetDir = Join-Path $TargetDir 'znver5'
+$zen5Exe = Join-Path $zen5TargetDir "$targetTriple\release\vodka.exe"
+# Game programs in the package: (file name in the package) = (built file).
+$gameExes = [ordered]@{ 'vodka.exe' = $exe }
+if (-not $NoZen5) { $gameExes['vodka-znver5.exe'] = $zen5Exe }
 
 if ($SkipBuild) {
-    foreach ($path in @($exe, $launcherExe)) {
+    foreach ($path in @(@($gameExes.Values) + $launcherExe)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Release executable missing at '$path'. Run the script without -SkipBuild first."
         }
@@ -197,6 +209,19 @@ if ($SkipBuild) {
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked -p larp --target $targetTriple }
 
+    # vodka-znver5.exe: the same program for AMD Zen 5 (the launcher checks the CPU first).
+    if (-not $NoZen5) {
+        Invoke-Build $repo @{
+            DXC = $dxc
+            RUSTFLAGS = '-C target-cpu=znver5'
+            CARGO_ENCODED_RUSTFLAGS = $null
+            CARGO_TARGET_DIR = $zen5TargetDir
+            CARGO_PROFILE_RELEASE_LTO = 'fat'
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+            VODKA_BUILD_ID = $buildId
+        } { cargo build --release --locked -p larp --target $targetTriple }
+    }
+
     # vodka-launcher.exe: the web UI, then the Tauri program that embeds it.
     Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
     Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs build }
@@ -208,7 +233,9 @@ if ($SkipBuild) {
     } { cargo build --release --locked }
 }
 
-Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
+foreach ($name in $gameExes.Keys) {
+    Assert-BuildId $name ([IO.File]::ReadAllBytes($gameExes[$name])) $buildId
+}
 Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
 # No replacement shaders in this repository or its release: the launcher and play.ps1 download
@@ -226,7 +253,7 @@ $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 $makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 
-$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'README.zh-CN.md', 'CHANGELOG.md', 'play.ps1')
+$rootFiles = @('vodka.exe', 'vodka-znver5.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'README.zh-CN.md', 'CHANGELOG.md', 'play.ps1')
 $subfolders = @{
     'scripts' = '^(get-runtimes\.ps1|shader-pack\.sha256)$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS)\.txt$'
@@ -285,7 +312,9 @@ try {
     foreach ($folder in $subfolders.Keys) {
         New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
     }
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'vodka.exe')
+    foreach ($name in $gameExes.Keys) {
+        Copy-Item -LiteralPath $gameExes[$name] -Destination (Join-Path $payload $name)
+    }
     Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'vodka-launcher.exe')
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
@@ -297,7 +326,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
+    $entryNames = @($gameExes.Keys) + @('vodka-launcher.exe') + @($copies.Keys) +
         @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -316,7 +345,7 @@ try {
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('vodka.exe', 'vodka-launcher.exe')) {
+        foreach ($name in @(@($gameExes.Keys) + 'vodka-launcher.exe')) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }

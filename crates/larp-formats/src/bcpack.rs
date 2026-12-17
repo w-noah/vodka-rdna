@@ -12,7 +12,6 @@
 //! the BC7 control codes and the dictionaries are constants of the format,
 //! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
 
-use std::cell::RefCell;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,10 +329,30 @@ pub fn old_bc7_reading() -> bool {
     std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
-const MAX_RETAINED_RECORDS: usize = 8 << 20;
+/// Blocks decoded at a time: the lanes fill a fixed buffer of this many
+/// records, and the blocks are made from it before the lanes go on. The
+/// records of a whole mip (1.5 to 2 times the output) are never held, so a
+/// decompression worker keeps no scratch between calls. (The strip idea is
+/// the jaxe fork's, GPL-3.0-or-later.)
+const STRIP: usize = 256;
+/// The longest record: 16 lanes, 2 symbols per block.
+const RECORD_MOST: usize = 32;
 
-thread_local! {
-    static RECORDS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+/// A strip's records, `n * stride` bytes for its `n` blocks, handed on as
+/// soon as the lanes have filled them.
+type Sink<'s> = dyn FnMut(&[u8]) -> Result<(), Error> + 's;
+
+/// The last [`HISTORY`] blocks a block's references reach back to, and how
+/// many blocks came before: kept from one strip to the next.
+struct History<T> {
+    first: usize,
+    ring: [T; HISTORY],
+}
+
+impl<T: Default + Copy> History<T> {
+    fn new() -> Box<Self> {
+        Box::new(Self { first: 0, ring: [T::default(); HISTORY] })
+    }
 }
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
@@ -368,35 +387,52 @@ fn decode_impl(
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    RECORDS.with(|scratch| {
-        let mut records = scratch.borrow_mut();
-        records.clear();
-        records.resize(blocks * stride, 0);
-        let res = (|| {
-            if simd {
-                lanes_decode(tables, widths, per, blocks, src, &mut records)?;
-            } else {
-                let mut next = src.iter().copied();
-                lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-            }
-            let records = records.chunks_exact(stride);
-            let out = dst.chunks_exact_mut(block);
-            let t = tables;
-            match bc {
-                1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-                3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-                4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-                5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-                6 => bc6(records, out, &t.bc6),
-                _ => bc7(records, out, t),
-            }
-        })();
-        if records.capacity() > MAX_RETAINED_RECORDS {
-            records.clear();
-            records.shrink_to(MAX_RETAINED_RECORDS);
+    let mut ring = [0u8; STRIP * RECORD_MOST];
+    let ring = &mut ring[..STRIP * stride];
+    let t = tables;
+    // The blocks made so far, and the stage that makes the next strip's.
+    let mut made = 0;
+    let mut out = |records: &[u8], stage: &mut dyn FnMut(std::slice::ChunksExact<'_, u8>, std::slice::ChunksExactMut<'_, u8>) -> Result<(), Error>| {
+        let n = records.len() / stride;
+        let blocks = &mut dst[made * block..(made + n) * block];
+        made += n;
+        stage(records.chunks_exact(stride), blocks.chunks_exact_mut(block))
+    };
+    let mut run = |sink: &mut Sink<'_>| -> Result<(), Error> {
+        if simd {
+            lanes_decode(t, widths, per, blocks, src, ring, sink)
+        } else {
+            let mut next = src.iter().copied();
+            lanes(t, widths, per, blocks, |_| next.next(), ring, sink)
         }
-        res
-    })
+    };
+    match bc {
+        // One call each, so each format's residual is inlined.
+        1 => {
+            let mut h = History::<Plain>::new();
+            run(&mut |r| out(r, &mut |rs, os| plain(rs, os, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack, &mut h)))
+        }
+        3 => {
+            let mut h = History::<Plain>::new();
+            run(&mut |r| out(r, &mut |rs, os| plain(rs, os, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack, &mut h)))
+        }
+        4 => {
+            let mut h = History::<Plain>::new();
+            run(&mut |r| out(r, &mut |rs, os| plain(rs, os, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack, &mut h)))
+        }
+        5 => {
+            let mut h = History::<Plain>::new();
+            run(&mut |r| out(r, &mut |rs, os| plain(rs, os, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack, &mut h)))
+        }
+        6 => {
+            let mut h = History::<(Bc6Ep, Bc6Ix)>::new();
+            run(&mut |r| out(r, &mut |rs, os| bc6(rs, os, &t.bc6, &mut h)))
+        }
+        _ => {
+            let mut h = History::<(Bc7Ep, Bc7Ix)>::new();
+            run(&mut |r| out(r, &mut |rs, os| bc7(rs, os, t, &mut h)))
+        }
+    }
 }
 
 // Lanes.
@@ -522,6 +558,7 @@ fn lanes(
     blocks: usize,
     mut fetch: impl FnMut(usize) -> Option<u8>,
     records: &mut [u8],
+    sink: &mut Sink<'_>,
 ) -> Result<(), Error> {
     let mut lanes = [Lane::default(); 16];
     let lanes = &mut lanes[..widths.len()];
@@ -568,6 +605,12 @@ fn lanes(
             };
             done = 0;
             moved = true;
+            // A full strip goes on to make its blocks; the next fills the
+            // records from the start.
+            if pos.is_multiple_of(STRIP * per) {
+                sink(&records[..at])?;
+                at = 0;
+            }
         }
         // Nothing read and nothing delivered for a few rounds: no lane can go on.
         idle = if taken > 0 || moved { 0 } else { idle + 1 };
@@ -575,11 +618,15 @@ fn lanes(
             return Err(Error("the stream ends early or is corrupt"));
         }
     }
+    if at != 0 {
+        sink(&records[..at])?;
+    }
     Ok(())
 }
 
-/// Decodes `src` into `records` using runtime-dispatched AVX2 SIMD when
-/// available, falling back to [`lanes`] on other CPUs.
+/// Decodes `src` strip by strip into `records` (room for [`STRIP`] records)
+/// using runtime-dispatched AVX2 SIMD when available, falling back to
+/// [`lanes`] on other CPUs; each strip goes to `sink`.
 fn lanes_decode(
     t: &Tables,
     widths: &[u8],
@@ -587,21 +634,22 @@ fn lanes_decode(
     blocks: usize,
     src: &[u8],
     records: &mut [u8],
+    sink: &mut Sink<'_>,
 ) -> Result<(), Error> {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 support was checked immediately above.
-        return unsafe { simd::lanes_avx2(t, widths, per, blocks, src, records) };
+        return unsafe { simd::lanes_avx2(t, widths, per, blocks, src, records, sink) };
     }
     let mut next = src.iter().copied();
-    lanes(t, widths, per, blocks, |_| next.next(), records)
+    lanes(t, widths, per, blocks, |_| next.next(), records, sink)
 }
 
 #[cfg(target_arch = "x86_64")]
 mod simd {
     use std::arch::x86_64::*;
 
-    use super::{Error, LOW, ROUND_BYTES, Tables};
+    use super::{Error, LOW, ROUND_BYTES, STRIP, Sink, Tables};
 
     #[repr(C, align(64))]
     struct Align64<T>(T);
@@ -696,7 +744,7 @@ mod simd {
             // 12 lanes, 1 symbol/block => 12 bytes exact at `pos * 12`.
             let base = pos * stride;
             debug_assert!(base + 12 <= records.len());
-            // SAFETY: `pos < blocks`, `stride == 12`, `records.len() == blocks * 12`.
+            // SAFETY: `pos < STRIP`, `stride == 12`, `records.len() == STRIP * 12`.
             unsafe {
                 let dst = records.as_mut_ptr().add(base);
                 _mm_storel_epi64(dst.cast(), row_syms);
@@ -708,7 +756,8 @@ mod simd {
         } else {
             let base = (pos >> 1) * stride;
             debug_assert!(base + stride <= records.len());
-            // SAFETY: `pos >> 1 < blocks`, `stride == n_lanes * 2` (24 or 32).
+            // SAFETY: `pos >> 1 < STRIP`, `stride == n_lanes * 2` (24 or 32),
+            // `records.len() == STRIP * stride`.
             unsafe {
                 let lo16 = _mm_unpacklo_epi8(*row0, row_syms);
                 let hi16 = _mm_unpackhi_epi8(*row0, row_syms);
@@ -789,6 +838,7 @@ mod simd {
         blocks: usize,
         src: &[u8],
         records: &mut [u8],
+        sink: &mut Sink<'_>,
     ) -> Result<(), Error> {
         let n_lanes = widths.len();
         debug_assert!(n_lanes == 12 || n_lanes == 16);
@@ -1104,11 +1154,16 @@ mod simd {
                 out_valid &= !deliver;
                 done |= deliver;
                 if done == active_mask {
+                    // The row's place in the strip being filled.
+                    let at = pos % (STRIP * per);
                     unsafe {
-                        flush_row(records, n_lanes, per, stride, pos, &mut row0, row_syms);
+                        flush_row(records, n_lanes, per, stride, at, &mut row0, row_syms);
                     }
                     pos += 1;
                     done = 0;
+                    if pos.is_multiple_of(STRIP * per) {
+                        sink(&records[..STRIP * stride])?;
+                    }
                 }
                 idle = 0;
             } else if can_take > 0 {
@@ -1119,6 +1174,10 @@ mod simd {
                     return Err(Error("the stream ends early or is corrupt"));
                 }
             }
+        }
+        let rest = pos % (STRIP * per);
+        if rest != 0 {
+            sink(&records[..rest / per * stride])?;
         }
         Ok(())
     }
@@ -1192,13 +1251,15 @@ fn plain<'a>(
     w: &Widths,
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
+    h: &mut History<Plain>,
 ) -> Result<(), Error> {
-    let mut history = [Plain::default(); HISTORY];
+    let history = &mut h.ring;
     let zero = Plain::default();
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    for (i, (s, block)) in (h.first..).zip(records.zip(out)) {
+        h.first = i + 1;
         let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+        let ep_ref = &pick(i, ep_ref, &history[..], dictionary, &zero).ep;
+        let ix_ref = &pick(i, ix_ref, &history[..], dictionary, &zero).ix;
         let mut v = residual(s);
         for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
             *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
@@ -1438,10 +1499,12 @@ fn bc7<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
+    h: &mut History<(Bc7Ep, Bc7Ix)>,
 ) -> Result<(), Error> {
-    let mut history = [(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    let history = &mut h.ring;
     let zero = (Bc7Ep::default(), Bc7Ix::default());
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    for (i, (s, block)) in (h.first..).zip(records.zip(out)) {
+        h.first = i + 1;
         let (ep_ref, ix_ref) = references(s, true);
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
         if ctrl == 0 {
@@ -1476,7 +1539,7 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, &history[..], &t.bc7, &zero).0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -1499,7 +1562,7 @@ fn bc7<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, &history[..], &t.bc7, &zero).1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -1738,8 +1801,9 @@ fn bc6<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
+    h: &mut History<(Bc6Ep, Bc6Ix)>,
 ) -> Result<(), Error> {
-    let mut history = [(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    let history = &mut h.ring;
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1753,7 +1817,8 @@ fn bc6<'a>(
             acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
         })
     };
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    for (i, (s, block)) in (h.first..).zip(records.zip(out)) {
+        h.first = i + 1;
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
         if !(1..=14).contains(&mode) {
@@ -1771,7 +1836,7 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
+        let r = &pick(i, ep_ref, &history[..], dictionary, &zero).0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -1795,7 +1860,7 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
+        let rx = &pick(i, ix_ref, &history[..], dictionary, &zero).1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,

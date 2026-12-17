@@ -202,6 +202,7 @@ pub fn run(
     let threads = worker_threads(
         jobs,
         logical,
+        Some(larp_core::cpu::tuning().offline),
         pipelines,
         larp_shader::emit::host_is_amd(),
         larp_gpu::pipeline::compile_slots,
@@ -848,13 +849,15 @@ fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) + S
 /// How many threads translate (`jobs`, else every one of `logical`
 /// processors). With `pipelines` each also has the host driver compile,
 /// which commits memory of its own: at most as many as a run's workers
-/// (three quarters of the processors, 2 to 24, at most 8 on an AMD card
+/// (the CPU's offline count `cpu_offline`, `larp_core::cpu::Tuning::offline`,
+/// else three quarters of the processors, 2 to 24; at most 8 on an AMD card
 /// (`amd`), `larp_gpu::pipeline`; an explicit `jobs` 1 to 24, as
 /// `LARP_PIPELINE_WORKERS` is), and of those what the commit headroom
 /// allows (`slots`, `larp_gpu::pipeline::compile_slots`). At least one.
 fn worker_threads(
     jobs: Option<usize>,
     logical: usize,
+    cpu_offline: Option<usize>,
     pipelines: bool,
     amd: bool,
     slots: impl Fn(usize) -> usize,
@@ -864,8 +867,10 @@ fn worker_threads(
     }
     let wanted = jobs.map_or_else(
         || {
+            // The CPU's offline count (`larp_core::cpu::Tuning::offline`):
+            // every thread on a fast core design, three quarters otherwise.
+            let n = cpu_offline.unwrap_or((logical * 3 / 4).clamp(2, 24)).clamp(1, 32);
             // AMD's compiler (`amdxc64`) crashed with more at once (larp #208).
-            let n = (logical * 3 / 4).clamp(2, 24);
             if amd { n.min(8) } else { n }
         },
         |j| j.clamp(1, 24),
@@ -1014,6 +1019,7 @@ pub fn prepare_shaders(
     let threads = worker_threads(
         jobs,
         logical,
+        Some(larp_core::cpu::tuning().offline),
         pipelines,
         larp_shader::emit::host_is_amd(),
         larp_gpu::pipeline::compile_slots,
@@ -1108,6 +1114,7 @@ pub fn prepare_shaders(
         let _ = std::io::stdout().flush();
     }
 
+    larp_hle::modules::d3d12x::flush_shader_cache();
     let (hits, misses) = larp_hle::modules::d3d12x::shader_cache_stats();
     println!(
         "prepared     {}/{total} shaders ({hits} cached, {misses} newly translated, {} pipelines, {} skipped)",
@@ -1161,25 +1168,32 @@ mod tests {
     #[test]
     fn workers_making_pipelines_are_bounded_by_commit_headroom() {
         // Translation alone: every logical processor, or as asked.
-        assert_eq!(worker_threads(None, 32, false, false, |_| 1), 32);
-        assert_eq!(worker_threads(Some(5), 32, false, false, |_| 1), 5);
+        assert_eq!(worker_threads(None, 32, None, false, false, |_| 1), 32);
+        assert_eq!(worker_threads(Some(5), 32, None, false, false, |_| 1), 5);
         // With pipelines: the runtime's worker count at most, then the
         // commit headroom's slots.
-        assert_eq!(worker_threads(None, 32, true, false, |n| n), 24);
-        assert_eq!(worker_threads(None, 8, true, false, |n| n), 6);
-        assert_eq!(worker_threads(None, 32, true, false, |n| n.min(3)), 3);
-        assert_eq!(worker_threads(Some(64), 32, true, false, |n| n.min(4)), 4);
+        assert_eq!(worker_threads(None, 32, None, true, false, |n| n), 24);
+        assert_eq!(worker_threads(None, 8, None, true, false, |n| n), 6);
+        assert_eq!(worker_threads(None, 32, None, true, false, |n| n.min(3)), 3);
+        assert_eq!(worker_threads(Some(64), 32, None, true, false, |n| n.min(4)), 4);
         // An explicit --jobs is held to the runtime's 24 workers at most too.
-        assert_eq!(worker_threads(Some(64), 32, true, false, |n| n), 24);
-        assert_eq!(worker_threads(Some(3), 32, true, false, |n| n), 3);
-        assert_eq!(worker_threads(Some(0), 32, true, false, |_| 0), 1);
-        assert_eq!(worker_threads(None, 1, false, false, |n| n), 1);
+        assert_eq!(worker_threads(Some(64), 32, None, true, false, |n| n), 24);
+        assert_eq!(worker_threads(Some(3), 32, None, true, false, |n| n), 3);
+        assert_eq!(worker_threads(Some(0), 32, None, true, false, |_| 0), 1);
+        assert_eq!(worker_threads(None, 1, None, false, false, |n| n), 1);
         // On an AMD card, 8 at most unless --jobs asks, as a run's workers.
-        assert_eq!(worker_threads(None, 16, true, true, |n| n), 8);
-        assert_eq!(worker_threads(None, 32, true, true, |n| n), 8);
-        assert_eq!(worker_threads(None, 8, true, true, |n| n), 6);
-        assert_eq!(worker_threads(Some(12), 32, true, true, |n| n), 12);
-        assert_eq!(worker_threads(None, 32, false, true, |n| n), 32);
+        assert_eq!(worker_threads(None, 16, None, true, true, |n| n), 8);
+        assert_eq!(worker_threads(None, 32, None, true, true, |n| n), 8);
+        assert_eq!(worker_threads(None, 8, None, true, true, |n| n), 6);
+        assert_eq!(worker_threads(Some(12), 32, None, true, true, |n| n), 12);
+        assert_eq!(worker_threads(None, 32, None, false, true, |n| n), 32);
+        // The CPU's offline count, when known: past 24 on a fast 32-thread
+        // part, still 8 on an AMD card, still under the headroom's slots.
+        assert_eq!(worker_threads(None, 32, Some(32), true, false, |n| n), 32);
+        assert_eq!(worker_threads(None, 8, Some(3), true, false, |n| n), 3);
+        assert_eq!(worker_threads(None, 32, Some(32), true, true, |n| n), 8);
+        assert_eq!(worker_threads(None, 32, Some(32), true, false, |n| n.min(2)), 2);
+        assert_eq!(worker_threads(Some(5), 32, Some(32), true, false, |n| n), 5);
     }
 
     #[test]

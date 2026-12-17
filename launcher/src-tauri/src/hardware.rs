@@ -7,6 +7,8 @@ use crate::presets::{self, MIN_AMD_DRIVER_STR};
 pub struct Hardware {
     pub gpu: Option<String>,
     pub vendor_id: Option<u32>,
+    /// An AMD Radeon RX 9000 (RDNA 4) card ([`is_rdna4`]).
+    pub rdna4: bool,
     pub vram_bytes: Option<usize>,
     pub ram_bytes: Option<u64>,
     pub amd_driver: Option<String>,
@@ -14,7 +16,76 @@ pub struct Hardware {
     pub min_amd_driver: &'static str,
     pub max_preset: &'static str,
     pub logical_cores: usize,
+    pub cpu: Cpu,
     pub os: String,
+}
+
+/// The CPU as the game sizes its pipeline and shader compile workers by
+/// (`larp_core::cpu`): name, core design, cores and compute class.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cpu {
+    /// The marketing name, `None` when the CPU reports none.
+    pub name: Option<String>,
+    /// The core design (`Zen4`, `AlderLake`, `Unknown`).
+    pub arch: String,
+    pub p_cores: usize,
+    pub e_cores: usize,
+    pub threads: usize,
+    /// Throughput in Zen 3 core equivalents, one decimal.
+    pub compute: f32,
+    /// `low`, `mid`, `high` or `enthusiast`.
+    pub tier: &'static str,
+}
+
+pub fn cpu() -> Cpu {
+    use larp_core::cpu::Tier;
+    let p = larp_core::cpu::profile();
+    let compute = p.compute();
+    let t = &p.topology;
+    Cpu {
+        name: (!p.brand.is_empty()).then(|| p.brand.clone()),
+        arch: format!("{:?}", p.arch),
+        p_cores: t.p_cores,
+        e_cores: t.e_cores,
+        threads: t.logical,
+        compute: (compute.total() * 10.0).round() / 10.0,
+        tier: match compute.tier() {
+            Tier::Low => "low",
+            Tier::Mid => "mid",
+            Tier::High => "high",
+            Tier::Enthusiast => "enthusiast",
+        },
+    }
+}
+
+/// The game's memory tuning turned on by default on an RDNA 4 card: the
+/// kept mip textures trimmed in steps with small ones last
+/// (`LARP_SMART_TRIM`), and fine ones unseen for a second dropped early
+/// (`LARP_VIEW_RESIDENCY`). From the jaxe fork, which turns them on for
+/// RDNA 4 only. A value the player set (their environment or the custom
+/// environment variables) wins.
+pub const RDNA4_MEMORY_ENV: &[(&str, &str)] = &[("LARP_SMART_TRIM", "1"), ("LARP_VIEW_RESIDENCY", "1")];
+
+/// Whether the adapter is an AMD RDNA 4 card: AMD's vendor ID and a name of
+/// the RX 9000 series ("Radeon RX 9070 XT", "RX 9060 XT") or of the
+/// workstation R9000 series ("Radeon AI PRO R9700").
+pub fn is_rdna4(vendor_id: Option<u32>, gpu: Option<&str>) -> bool {
+    if vendor_id != Some(0x1002) {
+        return false;
+    }
+    let Some(gpu) = gpu else { return false };
+    let upper = gpu.to_ascii_uppercase();
+    // "RX" or "R" then optional spaces, then 9 and three more digits.
+    let series = |prefix: &str| {
+        upper.match_indices(prefix).any(|(at, _)| {
+            let before_ok = upper[..at].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric());
+            let rest = upper[at + prefix.len()..].trim_start();
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            before_ok && digits.len() == 4 && digits.starts_with('9')
+        })
+    };
+    series("RX") || series("R")
 }
 
 #[cfg(windows)]
@@ -166,6 +237,7 @@ pub fn detect() -> Hardware {
             .to_owned()
     });
     let vendor_id = adapter.as_ref().map(|desc| desc.VendorId);
+    let rdna4 = is_rdna4(vendor_id, gpu.as_deref());
     let vram_bytes = adapter.map(|desc| desc.DedicatedVideoMemory);
     let amd_driver = if vendor_id == Some(0x1002) {
         detect_amd_driver(gpu.as_deref())
@@ -186,6 +258,7 @@ pub fn detect() -> Hardware {
     Hardware {
         gpu,
         vendor_id,
+        rdna4,
         vram_bytes,
         ram_bytes,
         amd_driver,
@@ -193,6 +266,7 @@ pub fn detect() -> Hardware {
         min_amd_driver: MIN_AMD_DRIVER_STR,
         max_preset,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+        cpu: cpu(),
         os,
     }
 }
@@ -202,6 +276,7 @@ pub fn detect() -> Hardware {
     Hardware {
         gpu: None,
         vendor_id: None,
+        rdna4: false,
         vram_bytes: None,
         ram_bytes: None,
         amd_driver: None,
@@ -209,6 +284,39 @@ pub fn detect() -> Hardware {
         min_amd_driver: MIN_AMD_DRIVER_STR,
         max_preset: presets::Tier::Low.id(),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+        cpu: cpu(),
         os: std::env::consts::OS.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_rdna4;
+
+    #[test]
+    fn rdna4_is_the_rx_9000_and_r9000_series_of_amd_only() {
+        for name in [
+            "AMD Radeon RX 9070 XT",
+            "AMD Radeon RX 9070",
+            "AMD Radeon RX 9070 GRE",
+            "AMD Radeon RX 9060 XT",
+            "AMD Radeon RX9070XT",
+            "AMD Radeon AI PRO R9700",
+        ] {
+            assert!(is_rdna4(Some(0x1002), Some(name)), "{name}");
+        }
+        for name in [
+            "AMD Radeon RX 7900 XTX",
+            "AMD Radeon RX 6800 XT",
+            "AMD Radeon RX 580",
+            "AMD Radeon(TM) 890M Graphics",
+            "AMD Radeon RX 90",
+            "AMD Radeon PRO W7900",
+        ] {
+            assert!(!is_rdna4(Some(0x1002), Some(name)), "{name}");
+        }
+        assert!(!is_rdna4(Some(0x10de), Some("NVIDIA GeForce RTX 9070")));
+        assert!(!is_rdna4(None, Some("AMD Radeon RX 9070 XT")));
+        assert!(!is_rdna4(Some(0x1002), None));
     }
 }

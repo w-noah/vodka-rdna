@@ -58,8 +58,12 @@ on:
 permissions:
   contents: read
 
+# A workflow_run is keyed on the repository and branch it ran for: forks'
+# branches are often `main` or `patch-1`, and by name alone two forks' runs,
+# or a fork's and the sweep after a push to main, would cancel each other.
+# A newer push to the same branch still cancels the older commit's run.
 concurrency:
-  group: claude-pr-${{ github.event.pull_request.number || inputs.pr || github.event.workflow_run.head_branch || 'sweep' }}
+  group: claude-pr-${{ github.event.pull_request.number || inputs.pr || (github.event.workflow_run && format('run-{0}-{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch)) || 'sweep' }}
   cancel-in-progress: true
 
 jobs:
@@ -84,9 +88,27 @@ jobs:
           while read -r n sha; do
             [[ -n "$n" ]] || continue
             (( started < 5 )) || { echo "5 started; the rest wait for the next sweep"; break; }
-            seen=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/statuses" \
-              --jq '[.[] | select(.context == "claude-review")] | length')
-            (( seen == 0 )) || continue
+            # The latest claude-review status (the API lists newest first).
+            # A run cancelled between its jobs can leave `pending` for good:
+            # past the jobs' own time-outs, take it as never started.
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/statuses" \
+              --jq '[.[] | select(.context == "claude-review")] | first // empty | "\(.state) \(.updated_at)"')
+            if [[ -n "$latest" ]]; then
+              read -r state at <<< "$latest"
+              [[ "$state" == "pending" ]] || continue
+              (( $(date -u +%s) - $(date -u -d "$at" +%s) > 45 * 60 )) || continue
+              # Each start below leaves a "queued" status. After three, stop
+              # spending runs on a commit whose runs keep dying, and say so.
+              tries=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/statuses?per_page=100" \
+                --jq '[.[] | select(.context == "claude-review" and .description == "Claude review queued")] | length')
+              if (( tries >= 3 )); then
+                echo "#$n at ${sha:0:7}: $tries starts never finished; giving up"
+                gh api "repos/$GITHUB_REPOSITORY/statuses/$sha" -f state=error -f context=claude-review \
+                  -f description="Claude review never finished after $tries starts: run it by hand" >/dev/null
+                continue
+              fi
+              echo "#$n at ${sha:0:7} has been pending since $at: starting it again"
+            fi
             echo "starting a review of #$n at ${sha:0:7}"
             # Pending at once, so the next sweep does not start it twice.
             gh api "repos/$GITHUB_REPOSITORY/statuses/$sha" -f state=pending \
@@ -106,7 +128,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       pull-requests: read
-      statuses: read
+      statuses: write
     outputs:
       run: ${{ steps.pr.outputs.run }}
       number: ${{ steps.pr.outputs.number }}
@@ -161,6 +183,13 @@ jobs:
             (( seen == 0 )) || skip "already reviewed at ${sha:0:7}"
             fork=true
           fi
+          # A fork's commit can be reviewed by workflow_run and by the sweep's
+          # dispatch, whose concurrency groups differ. Pending at once, as the
+          # sweep does, so neither path starts a second review of it.
+          if [[ "$fork" == "true" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$sha" -f state=pending \
+              -f context=claude-review -f description="Claude review running" >/dev/null
+          fi
           {
             echo "run=true"; echo "number=$number"; echo "sha=$sha"; echo "base=$base"
             echo "author=$author"; echo "fork=$fork"
@@ -189,17 +218,29 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR: ${{ needs.pr.outputs.number }}
         run: |
+          # Only labels set after this moment count as this run's verdict.
+          echo "REVIEW_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
           gh label create claude-approved --color 0e8a16 --force --repo "$GITHUB_REPOSITORY" >/dev/null
           gh label create claude-changes-requested --color d73a4a --force --repo "$GITHUB_REPOSITORY" >/dev/null
           gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --remove-label claude-approved,claude-changes-requested || true
 
-      - uses: anthropics/claude-code-action@v1
+      # Pinned: the fork safety below was checked in this commit's source.
+      # A prompt on these events selects agent mode (src/modes/detector.ts),
+      # and agent mode never checks out or fetches the pull request's head
+      # (src/modes/agent/index.ts); only tag mode does. Recheck both before
+      # moving the pin.
+      - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
           # Outside contributors have no write access: review them anyway.
           # Claude can only read, and comment on and label this pull request.
           allowed_non_write_users: "*"
+          # The action skips forks' pull requests unless told otherwise. Safe
+          # here: only the base commit is in the workspace (the checkout above,
+          # and agent mode checks out nothing), so the fork's code, .claude/
+          # and CLAUDE.md never load; the tools can only read, comment and label.
+          allow_fork_prs: "true"
           # The sweep starts reviews of fork pull requests as this bot.
           allowed_bots: "github-actions,github-actions[bot]"
           claude_args: |
@@ -251,16 +292,34 @@ jobs:
             Do not merge, close, or edit the pull request's title, body or code.
 
       # Marks the commit as reviewed, so the sweep does not start it again.
+      # The action can skip itself and still succeed, so the job's status
+      # alone proves nothing: a finished review leaves one of the labels,
+      # which the step before the review removed, set by this workflow's bot
+      # during this run (not by a person by hand).
       - name: Record the review on the commit
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ needs.pr.outputs.number }}
           SHA: ${{ needs.pr.outputs.sha }}
           OUTCOME: ${{ job.status }}
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          if [[ "$OUTCOME" == "success" ]]; then state=success desc="Claude review posted"
-          else state=error desc="Claude review did not finish: run it again by hand"; fi
+          labels=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json labels --jq '[.labels[].name] | join(",")' || true)
+          ours=""
+          if [[ -n "${REVIEW_START:-}" ]]; then
+            ours=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/events" --paginate --jq '.[]
+              | select(.event == "labeled" and .actor.login == "github-actions[bot]"
+                and (.label.name == "claude-approved" or .label.name == "claude-changes-requested")
+                and .created_at >= env.REVIEW_START) | .label.name' || true)
+          fi
+          # The verdict is a label the bot set in this run that is still on.
+          verdict=""
+          for l in $ours; do [[ ",$labels," == *",$l,"* ]] && verdict=$l; done
+          if [[ "$OUTCOME" != "success" ]]; then state=error desc="Claude review did not finish: run it again by hand"
+          elif [[ -z "$verdict" ]]; then
+            state=error desc="Claude set no verdict (skipped?): run it again by hand"
+          else state=success desc="Claude review posted"; fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$state" \
             -f context=claude-review -f description="$desc" -f target_url="$URL" >/dev/null
 

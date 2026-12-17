@@ -168,7 +168,10 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 
 /// The target for scaling streaming categories. Use the explicit target when
 /// present. For an adapter under 10 GiB, otherwise use a third of the lesser
-/// of its dedicated memory and the current process budget, rounded to 64 KiB.
+/// of its dedicated memory and the current process budget, but at least a
+/// quarter of its dedicated memory up to 1536 MiB, so a briefly low process
+/// budget at launch cannot crush an 8 GB card's textures into a mosaic.
+/// Rounded to 64 KiB. (From jaxe's `small_card_cap`.)
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -176,7 +179,25 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let base = if process_budget == 0 { physical } else { process_budget.min(physical) };
+    let floor = (physical / 4).min(1536 << 20);
+    ((base / 3).max(floor).min(physical / 3)) & !0xFFFF
+}
+
+/// Categories of 64 MiB or less keep the title's budget. On Series S
+/// categories 5..8 are 16, 8, 16 and 1 MiB (64, 8, 64 and 1 MiB on Series X),
+/// while the five world categories are 80..1855 MiB. Lowered with the rest,
+/// they starved what the map and the interface stream, and the map never
+/// finished loading, for very little memory saved. (From jaxe.)
+const SMALL_CATEGORY: u64 = 64 << 20;
+
+/// Category budget `c` in the ratio `to / own`; a small one
+/// ([`SMALL_CATEGORY`]) as it is.
+fn scaled(c: u64, to: u64, own: u64) -> u64 {
+    if c <= SMALL_CATEGORY || own == 0 {
+        return c;
+    }
+    ((u128::from(c) * u128::from(to) / u128::from(own)) as u64) & !0xFFFF
 }
 
 /// The target the launch asked for (`larp run --stream-budget`) lowers
@@ -255,7 +276,7 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = scaled(c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
@@ -1706,9 +1727,10 @@ mod tests {
             let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
             // SAFETY: isolated live counters and category array, no workers.
             let changed = unsafe { scale_categories(&title, 2500 * MIB) }.unwrap();
+            // Categories of 64 MiB or less keep the title's budget.
             assert_eq!(categories, [
                 678232064, 63242240, 65863680, 52690944, 65863680,
-                10485760, 5242880, 10485760, 655360, 0,
+                16 * MIB, 8 * MIB, 16 * MIB, MIB, 0,
             ]);
             assert_eq!(changed[0], [1029 * MIB, categories[0]]);
             assert_eq!(t.budget(), 3977 * MIB);
@@ -1887,6 +1909,11 @@ mod tests {
         assert_eq!(auto_category_target(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_category_target(0, 0, 0), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 0), 0);
+        // A briefly low process budget is floored at a quarter of the card, up to 1536 MiB.
+        assert_eq!(auto_category_target(0, 1 << 30, 8 << 30), 1536 << 20);
+        assert_eq!(auto_category_target(0, 1 << 30, 4 << 30), 1 << 30);
+        // An unknown process budget uses the card's own memory.
+        assert_eq!(auto_category_target(0, 0, 6 << 30), 2 << 30);
     }
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
