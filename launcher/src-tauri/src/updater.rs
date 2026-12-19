@@ -53,6 +53,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 128 * 1024 * 1024;
+const CLEAR_SHADER_CACHE_ON_UPDATE: &str = "LARP_CLEAR_SHADER_CACHE_ON_UPDATE";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -458,6 +459,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     if trimmed.is_empty() || trimmed.ends_with('/') {
         return None;
     }
+
     let path = Path::new(trimmed);
     let mut clean = PathBuf::new();
     for comp in path.components() {
@@ -484,7 +486,56 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
         {
             Some(clean)
         }
+        // The troubleshooting skill for a player's own AI.
+        ("vodka-rdna-fix", Some(name))
+            if iter.next().is_none()
+                && matches!(
+                    name.as_os_str().to_str(),
+                    Some(
+                        "SKILL.md"
+                            | "switches.md"
+                            | "collect.ps1"
+                            | "switch.ps1"
+                            | "HOW-TO-USE.md"
+                            | "HOW-TO-USE.zh-CN.md"
+                    )
+                ) =>
+        {
+            Some(clean)
+        }
         _ => None,
+    }
+}
+
+fn clear_shader_cache_on_update(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn clear_shader_and_pipeline_cache(cache_dir: &Path) -> Result<()> {
+    if cache_dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    for subdir in ["shaders", "pipelines"] {
+        let path = cache_dir.join(subdir);
+        match fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("Clearing {}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+fn clear_shader_cache_best_effort(cache_dir: Option<&Path>) -> bool {
+    let Some(cache_dir) = cache_dir else {
+        return false;
+    };
+    match clear_shader_and_pipeline_cache(cache_dir) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("Could not clear shader cache; continuing update: {error:#}");
+            false
+        }
     }
 }
 
@@ -703,23 +754,40 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
     let (launcher_bytes, installed_vodka_exe) = apply_archive(archive_file, &install_dir)?;
     drop(temp);
 
-    // Migrate saved launcher-config.json from legacy larp.exe -> vodka.exe if applicable,
-    // and clear cached shaders/pipelines so the updated build recompiles them before Play.
+    // The runtime validates cache entries against shader and pipeline inputs.
+    // Keep the player's caches unless they explicitly opt in to clearing them.
+    let clear_cache = clear_shader_cache_on_update(std::env::var(CLEAR_SHADER_CACHE_ON_UPDATE).ok().as_deref());
     let cache_dir = match Config::load(base) {
         Ok(mut cfg) => {
-            if installed_vodka_exe
-                && crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir))
-            {
+            if installed_vodka_exe && crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir)) {
                 let _ = cfg.save(base);
             }
-            if cfg.paths.cache_dir.as_os_str().is_empty() {
+            Some(if cfg.paths.cache_dir.as_os_str().is_empty() {
                 base.join("cache")
             } else {
                 cfg.paths.cache_dir
-            }
+            })
         }
-        Err(_) => base.join("cache"),
+        Err(error) if clear_cache => {
+            eprintln!(
+                "Could not read launcher config; continuing update without clearing shader cache: {error:#}"
+            );
+            None
+        }
+        Err(_) => None,
     };
+    if clear_cache {
+        emit_progress(app, "installing", "Clearing shader and pipeline cache (requested)…", 0, None);
+        if !clear_shader_cache_best_effort(cache_dir.as_deref()) {
+            emit_progress(
+                app,
+                "installing",
+                "Could not clear shader cache; continuing update (see launcher log).",
+                0,
+                None,
+            );
+        }
+    }
     if installed_vodka_exe {
         // Best-effort cleanup of stale larp.exe when vodka.exe is now installed alongside it.
         let legacy = install_dir.join("larp.exe");
@@ -727,12 +795,6 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
             let _ = fs::remove_file(&legacy);
         }
     }
-    emit_progress(app, "installing", "Finishing the update…", 0, None);
-    // The shader and pipeline caches stay: they are keyed by shader source and
-    // host limits, so an update does not need them rebuilt. An update that
-    // cleared them made the first Play sit through Prepare Shaders again.
-    process::check_version_change(base, &cache_dir, &info.latest_version);
-
     let mut relaunch_target = current_exe.clone();
     if let Some(new_launcher) = launcher_bytes {
         self_replace_executable(&current_exe, &new_launcher)?;
@@ -764,6 +826,34 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     #[test]
+    fn shader_cache_clearing_is_opt_in_and_limited_to_shader_entries() {
+        assert!(!clear_shader_cache_on_update(None));
+        assert!(!clear_shader_cache_on_update(Some("0")));
+        assert!(clear_shader_cache_on_update(Some("1")));
+        assert!(clear_shader_cache_on_update(Some(" TRUE ")));
+
+        let dir = tempfile::tempdir().unwrap();
+        for subdir in ["shaders", "pipelines", "dstorage", "images"] {
+            fs::create_dir_all(dir.path().join(subdir)).unwrap();
+            fs::write(dir.path().join(subdir).join("entry.bin"), b"entry").unwrap();
+        }
+        clear_shader_and_pipeline_cache(dir.path()).unwrap();
+        assert!(!dir.path().join("shaders").exists());
+        assert!(!dir.path().join("pipelines").exists());
+        assert!(dir.path().join("dstorage/entry.bin").is_file());
+        assert!(dir.path().join("images/entry.bin").is_file());
+    }
+
+    #[test]
+    fn failed_opt_in_cache_clear_is_non_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("pipelines"), b"not a directory").unwrap();
+
+        assert!(!clear_shader_cache_best_effort(Some(dir.path())));
+        assert!(!clear_shader_cache_best_effort(None));
+    }
+
+    #[test]
     fn semver_ordering_handles_v_prefix_and_prereleases() {
         assert!(is_newer("0.1.1", "0.2.0"));
         assert!(is_newer("0.1.1", "v0.2.0"));
@@ -789,6 +879,11 @@ mod tests {
         assert!(allowed_release_entry("pipelines-list/created-shaders.bin").is_none());
         assert!(allowed_release_entry("pipelines-list/x/created-pipelines.bin").is_none());
         assert!(allowed_release_entry("pipelines-list/../vodka.exe").is_none());
+        assert!(allowed_release_entry("vodka-rdna-fix/SKILL.md").is_some());
+        assert!(allowed_release_entry("vodka-rdna-fix/collect.ps1").is_some());
+        assert!(allowed_release_entry("vodka-rdna-fix/HOW-TO-USE.zh-CN.md").is_some());
+        assert!(allowed_release_entry("vodka-rdna-fix/other.ps1").is_none());
+        assert!(allowed_release_entry("vodka-rdna-fix/x/SKILL.md").is_none());
     }
 
     #[test]
@@ -851,6 +946,31 @@ mod tests {
             zw.write_all(bytes).unwrap();
         }
         zw.finish().unwrap();
+    }
+
+    #[test]
+    fn release_archive_cannot_replace_local_shader_and_pipeline_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("release.zip");
+        let shader = "cache/shaders/partial.bin";
+        let pipelines = "cache/pipelines/created-pipelines.bin";
+        for path in [shader, pipelines] {
+            let file = dir.path().join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"local").unwrap();
+        }
+        release_zip(&zip, &[
+            ("vodka.exe", b"updated"),
+            ("pipelines-list/created-pipelines.bin", b"shipped"),
+            (shader, b"foreign"),
+            (pipelines, b"foreign"),
+        ]);
+        let (_, installed) = apply_archive(File::open(zip).unwrap(), dir.path()).unwrap();
+        assert!(installed);
+        assert_eq!(fs::read(dir.path().join("pipelines-list/created-pipelines.bin")).unwrap(), b"shipped");
+        for path in [shader, pipelines] {
+            assert_eq!(fs::read(dir.path().join(path)).unwrap(), b"local");
+        }
     }
 
     #[test]

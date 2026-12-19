@@ -133,7 +133,9 @@ enum Verdict {
 fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
     let filter = desc.Filter.0;
     let reduction = (filter >> 7) & 3;
-    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
+    // D3D12 selects comparison sampling through Filter. Ordinary filters can carry
+    // an unused ComparisonFunc, including ALWAYS from CreateSamplerX.
+    let verdict = if reduction == 1 {
         Verdict::Comparison
     } else if reduction != 0 {
         Verdict::Reduction
@@ -316,6 +318,48 @@ mod tests {
         // A bias already at the end the offset pushes towards stays.
         let at_min = desc(|w| w[11] = (-16.0f32).to_bits());
         assert_eq!(apply(at_min, -1.0).1, Verdict::Same);
+    }
+
+    #[test]
+    fn normal_filters_ignore_unused_comparison_functions() {
+        // CreateSamplerX maps ALWAYS to an ordinary filter. CreateSampler
+        // can also carry an unused comparison function on a plain filter.
+        for (min, mag) in [(1, 1), (3, 3)] {
+            let plain = desc(|w| (w[1], w[2], w[16]) = (mag, min, 8));
+            assert_eq!(plain.ComparisonFunc, D3D12_COMPARISON_FUNC_ALWAYS);
+            for func in 1..=8 {
+                let mut input = plain;
+                input.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                for bias in [-0.5, 0.5] {
+                    let (out, verdict) = apply(input, bias);
+                    assert_eq!(verdict, Verdict::Changed);
+                    assert_eq!(
+                        out,
+                        D3D12_SAMPLER_DESC {
+                            MipLODBias: bias,
+                            ..input
+                        }
+                    );
+                }
+                assert_eq!(apply(input, 0.0).0, input);
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_and_reduction_filters_always_keep_their_bias() {
+        for mode in 0..=2 {
+            let mut input = desc(|w| (w[5], w[11], w[16]) = (mode, 0.25f32.to_bits(), 4));
+            let expected = if mode == 0 {
+                Verdict::Comparison
+            } else {
+                Verdict::Reduction
+            };
+            for func in 1..=8 {
+                input.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                assert_eq!(apply(input, -1.0), (input, expected));
+            }
+        }
     }
 
     #[test]

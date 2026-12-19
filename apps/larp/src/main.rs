@@ -6,12 +6,15 @@
 mod agility;
 mod census;
 mod copyback;
+mod guarded;
+mod hair;
 mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
 mod mods;
 mod pieces;
+mod record_room;
 mod run;
 mod shader;
 mod subrender;
@@ -150,7 +153,7 @@ enum Command {
     /// using the exact same host device limits and cache key as `larp run`.
     PrepareShaders {
         paths: Vec<PathBuf>,
-        /// Also warm host D3D12 pipelines for each translated shader.
+        /// Also replay recorded game pipelines into the host D3D12 cache.
         #[arg(long)]
         pipelines: bool,
         /// Worker threads (default: every logical core; with --pipelines

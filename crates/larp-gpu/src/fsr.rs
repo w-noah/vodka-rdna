@@ -5,8 +5,10 @@
 //! own calls passed on with what names the console replaced by the host's:
 //! the backend description, the command list and the resources.
 //!
-//! The runtime picks the newest upscaler the card has (FSR 4 on the AMD
-//! cards that have it, else FSR 3.1); [`version`] says which.
+//! The upscaler version is pinned by [`ask_version`] (`fsr_version`), by
+//! default FSR 4 on an RX 9000 card (RDNA 4) and FSR 3.1 on an older AMD
+//! card; on another vendor's card the runtime picks the newest it offers.
+//! [`version`] says which runs.
 //!
 //! AMD's documents ask that every input be readable by a compute shader
 //! when the dispatch is recorded, and the output writable
@@ -24,7 +26,7 @@
 //! it is handed.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
@@ -88,15 +90,18 @@ const _: () = {
     assert!(std::mem::size_of::<DispatchUpscale>() == 0x1B0);
 };
 
+const EXPOSURE: usize = 3;
 const OUTPUT: usize = 6;
 /// The inputs the dispatch cannot do without: colour, depth, motion
 /// vectors.
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
+const HDR: u32 = 1 << 0;
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+const AUTO_EXPOSURE: u32 = 1 << 5;
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
@@ -211,28 +216,99 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
-/// Optional provider override (`LARP_FSR_VERSION`, e.g. `3.1` or `4.0`).
+/// The FSR version asked for (`fsr_version` in `settings.ini`, or
+/// `LARP_FSR_VERSION`, through `larp_hle::settings`): 4, 3 (FSR 3.1), or 0
+/// for the default ([`default_major`]). Taken at the next context the title
+/// makes (its frame reset).
+static ASKED_VERSION: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for FSR 4 (`Some(4)`), FSR 3.1 (`Some(3)`) or the default (`None`),
+/// from any thread at any time.
+pub fn ask_version(major: Option<u32>) {
+    ASKED_VERSION.store(
+        match major {
+            Some(4) => 4,
+            Some(3) => 3,
+            _ => 0,
+        },
+        Relaxed,
+    );
+}
+
+/// The default FSR version on this host: FSR 4 on an RX 9000 card (RDNA
+/// 4), FSR 3.1 on an older AMD card (the runtime offers FSR 4 there too,
+/// but it is made for RDNA 4); `None` (the newest the runtime offers) on
+/// another vendor's card.
+fn default_major() -> Option<u32> {
+    if larp_shader::emit::host_is_rdna4() {
+        Some(4)
+    } else if larp_shader::emit::host_is_amd() {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// The version asked for, or this host's default ([`default_major`]).
+fn wanted_major() -> Option<u32> {
+    match ASKED_VERSION.load(Relaxed) {
+        0 => default_major(),
+        n => Some(n),
+    }
+}
+
+/// Of the upscaler versions the runtime offers (`name` like `3.1.6`), the
+/// newest of the major version `major` (4: `4.x`, 3: `3.1.x`).
+fn pick_version(offered: &[(u64, String)], major: u32) -> Option<(u64, String)> {
+    let prefix = if major >= 4 { "4." } else { "3.1" };
+    offered
+        .iter()
+        .filter(|(_, name)| name.trim().starts_with(prefix))
+        .max_by(|(_, a), (_, b)| version_key(a).cmp(&version_key(b)))
+        .cloned()
+}
+
+/// A version's name as numbers, to order them (`3.1.6` before `3.1.10`).
+fn version_key(name: &str) -> Vec<u32> {
+    name.trim().split('.').map(|part| part.trim().parse().unwrap_or(0)).collect()
+}
+
+/// The provider to pin for the context about to be made: the version asked
+/// for or this host's default, where the runtime offers it; `None` (the
+/// newest it offers) otherwise.
 fn pinned_version() -> Option<(u64, String)> {
-    static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
-    PINNED
-        .get_or_init(|| {
-            let asked = std::env::var("LARP_FSR_VERSION").ok().map(|v| v.trim().to_owned()).unwrap_or_default();
-            if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
-                return None;
-            }
-            let offered = ffx::versions(ffx::CREATE_UPSCALE);
-            let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
-            match &found {
-                Some((_, name)) => tracing::info!(asked, version = %name, "FSR: version pinned by LARP_FSR_VERSION"),
-                None => tracing::warn!(
-                    asked,
-                    offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
-                    "FSR: LARP_FSR_VERSION names no version the card offers; the newest is taken"
-                ),
-            }
-            found
-        })
-        .clone()
+    let major = wanted_major()?;
+    let offered = ffx::versions(ffx::CREATE_UPSCALE);
+    let found = pick_version(&offered, major);
+    let asked = ASKED_VERSION.load(Relaxed) != 0;
+    match &found {
+        Some((_, name)) => tracing::info!(
+            version = %name,
+            by = if asked { "fsr_version" } else { "the card's default" },
+            "FSR: upscaler version picked"
+        ),
+        None => tracing::warn!(
+            major,
+            offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            "FSR: the runtime offers no such upscaler version; the newest is taken"
+        ),
+    }
+    found
+}
+
+/// The FSR version option's line for the menu: what is asked for and what
+/// runs.
+pub fn version_status() -> String {
+    let wanted = match wanted_major() {
+        Some(4) => "FSR 4",
+        Some(_) => "FSR 3.1",
+        None => "the newest",
+    };
+    let by = if ASKED_VERSION.load(Relaxed) == 0 { " (the card's default)" } else { "" };
+    match RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        Some(running) => format!("Asked: {wanted}{by}; running: FSR {running}."),
+        None => format!("Asked: {wanted}{by}; taken when FSR next upscales."),
+    }
 }
 
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
@@ -332,7 +408,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
+pub(crate) fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
@@ -418,6 +494,35 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            drop(context);
+            if result == Some(ffx::OK) {
+                let raw = |i: usize| host[i].map_or(std::ptr::null_mut(), |r| r.as_raw());
+                let stands = |i: usize| crate::nr::Named {
+                    resource: named[i],
+                    state: legacy_state(if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state }),
+                };
+                // The list's state is set again below, whether it ran or not.
+                crate::nr::after_upscaler(
+                    list,
+                    stands(OUTPUT),
+                    stands(EXPOSURE),
+                    crate::nr::Inputs {
+                        output: raw(OUTPUT),
+                        depth: raw(1),
+                        vectors: raw(2),
+                        exposure: raw(EXPOSURE),
+                        render: title.render,
+                        upscale: title.upscale,
+                        vectors_scale: title.vectors_scale,
+                        pre_exposure: title.pre_exposure,
+                        reset: title.reset != 0,
+                        hdr: ctx_flags & HDR != 0,
+                        auto_exposure: ctx_flags & AUTO_EXPOSURE != 0,
+                        depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+                        vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                    },
+                );
+            }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -484,4 +589,31 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offered() -> Vec<(u64, String)> {
+        vec![(1, "4.1.2".to_owned()), (2, "3.1.6".to_owned()), (3, "2.3.4".to_owned()), (4, "3.1.10".to_owned())]
+    }
+
+    #[test]
+    fn picks_the_newest_of_the_major_version_asked_for() {
+        assert_eq!(pick_version(&offered(), 4).map(|v| v.1).as_deref(), Some("4.1.2"));
+        assert_eq!(pick_version(&offered(), 3).map(|v| v.1).as_deref(), Some("3.1.10"));
+        assert_eq!(pick_version(&offered()[1..3], 4), None, "no FSR 4 offered");
+        assert_eq!(pick_version(&[(3, "2.3.4".to_owned())], 3), None, "FSR 2 is not 3.1");
+    }
+
+    #[test]
+    fn asked_version_wins_over_the_default() {
+        ask_version(Some(4));
+        assert_eq!(wanted_major(), Some(4));
+        ask_version(Some(3));
+        assert_eq!(wanted_major(), Some(3));
+        ask_version(None);
+        assert_eq!(ASKED_VERSION.load(Relaxed), 0);
+    }
 }

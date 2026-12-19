@@ -1,6 +1,6 @@
 [package]
 name = "larp-ultrawide"
-description = "Ultrawide and any-resolution support: VI-Ultrawide v0.1.9 by outcome (github.com/outcome/VI-Ultrawide), built in"
+description = "Ultrawide and any-resolution support: VI-Ultrawide v0.1.11 by outcome (github.com/outcome/VI-Ultrawide), built in"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

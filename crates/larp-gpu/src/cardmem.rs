@@ -160,13 +160,13 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
+/// Keep the sampled usage and texture heap size together with the bytes
+/// admitted by [`may_place`] since that sample. Refresh on the first call
+/// each frame or after [`HELD`] if no frame begins.
+fn look() -> (Option<Figures>, u64, u64) {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut l);
-    (l.figures, l.heaps)
+    (l.figures, l.heaps, l.placed)
 }
 
 fn refresh_look(l: &mut Look) {
@@ -548,13 +548,17 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// Include both heap growth and copies admitted since the last usage
+/// sample. Without a sample, allow the texture heaps to grow.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let (Some(f), at_look, placed) = look() else { return true };
+    let placed = if crate::perf_flags::grow_counts_copies() { placed } else { 0 };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    growth_fits(f, placed, grown, bytes)
+}
+
+fn growth_fits(f: Figures, placed: u64, grown: u64, bytes: u64) -> bool {
+    u128::from(f.used) + u128::from(placed) + u128::from(grown) + u128::from(bytes) <= u128::from(f.target())
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -597,10 +601,14 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
+/// Whether Ray Reconstruction, frame generation or neural rendering is on,
+/// so takes card memory of its own ([`placement_cap`]).
 fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+    takes_room(crate::rr::ready(), crate::dlssfg::generated_each(), crate::nr::holds())
+}
+
+fn takes_room(rr: bool, generated: u32, nr: bool) -> bool {
+    rr || generated > 0 || nr
 }
 
 fn placement_room() -> u64 {
@@ -770,6 +778,27 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn texture_growth_counts_copies_admitted_since_the_sample() {
+        let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 6 * GIB };
+        let block = 128 << 20;
+        let placed = 64 << 20;
+        let grown = f.target() - f.used - placed - block;
+        assert!(growth_fits(f, placed, grown, block));
+        assert!(!growth_fits(f, placed + 1, grown, block));
+        assert!(!growth_fits(f, placed, grown + 1, block));
+        assert!(growth_fits(f, 0, grown + 1, block));
+        assert!(!growth_fits(f, u64::MAX, grown, block));
+    }
+
+    #[test]
+    fn neural_rendering_takes_room_as_frame_generation_does() {
+        assert!(!takes_room(false, 0, false));
+        assert!(takes_room(false, 0, true));
+        assert!(takes_room(false, 1, false));
+        assert!(takes_room(true, 0, false));
+    }
 
     #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {

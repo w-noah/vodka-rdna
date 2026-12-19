@@ -243,7 +243,13 @@ fn ready() -> Option<&'static Ready> {
 
 /// Whether the dispatches that trace are held back now (dropped, as before [`Ready`]): for
 /// `LARP_RT_HOLD_FRAMES` frames (60 on an AMD host, else 0) from the first one that traces,
-/// and again from the first after [`HOLD_GAP`] frames with none (a loading screen).
+/// and again from the first after [`HOLD_GAP`] frames with none in which the title built or
+/// rehydrated at least [`HOLD_WORLD_BUILDS`] bottom levels (a loading screen, [`rearm`]).
+///
+/// A gap without such builds (the pause menu, the map, the phone, a minimized window) does not
+/// hold them back: the world is the one already traced, and 60 frames without the title's ray
+/// tracing passes left their outputs and the denoiser's history unwritten, shown as coloured
+/// blotches over the scene and no sun shadows for about a second after closing the menu.
 ///
 /// port-gellhorn (gellhorn-050 387dc775, RESEARCH.md section 13): on an RX 7600 the device
 /// hung (DXGI_ERROR_DEVICE_HUNG) at the first frames that traced on entering the world, with
@@ -270,16 +276,50 @@ fn held() -> bool {
     }
     static START: AtomicU64 = AtomicU64::new(0);
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST_BUILDS: AtomicU64 = AtomicU64::new(0);
     let now = crate::frame::current();
+    let builds = WORLD_BUILDS.load(Ordering::Relaxed);
     let last = LAST.swap(now, Ordering::Relaxed);
-    if last == u64::MAX || now > last.saturating_add(HOLD_GAP) {
+    let last_builds = LAST_BUILDS.swap(builds, Ordering::Relaxed);
+    if rearm(now, last, builds.wrapping_sub(last_builds)) {
         START.store(now, Ordering::Relaxed);
     }
     now < START.load(Ordering::Relaxed).saturating_add(frames)
 }
 
-/// Frames without a dispatch that traces after which [`held`] holds the next ones back again.
+/// Whether [`held`] starts holding back again at frame `now`, the last dispatch that traced
+/// having been at frame `last` (`u64::MAX`: none yet), with `builds` bottom levels built or
+/// rehydrated since: at the first, and after a gap of more than [`HOLD_GAP`] frames in which
+/// the title loaded a world ([`HOLD_WORLD_BUILDS`]).
+fn rearm(now: u64, last: u64, builds: u64) -> bool {
+    last == u64::MAX || (now > last.saturating_add(HOLD_GAP) && builds >= HOLD_WORLD_BUILDS)
+}
+
+#[cfg(test)]
+#[test]
+fn the_hold_rearms_after_a_loading_screen_but_not_after_a_menu() {
+    // The first frame that traces.
+    assert!(rearm(100, u64::MAX, 0));
+    // Tracing every frame, or a short gap.
+    assert!(!rearm(101, 100, 0));
+    assert!(!rearm(130, 100, 5_000));
+    // A long pause menu, map or minimized window: the world was not loaded again.
+    assert!(!rearm(2_000, 100, 0));
+    assert!(!rearm(2_000, 100, HOLD_WORLD_BUILDS - 1));
+    // A loading screen.
+    assert!(rearm(2_000, 100, HOLD_WORLD_BUILDS));
+}
+
+/// Frames without a dispatch that traces after which [`held`] may hold the next ones back again.
 const HOLD_GAP: u64 = 30;
+
+/// Bottom levels built or rehydrated during such a gap from which it is a world being loaded
+/// (and the next tracing frames are held back), not a menu over the same world.
+const HOLD_WORLD_BUILDS: u64 = 256;
+
+/// Bottom levels built or rehydrated by the title, for the process's life (not reset at the
+/// reports, unlike [`C`]): read by [`held`].
+static WORLD_BUILDS: AtomicU64 = AtomicU64::new(0);
 
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
@@ -4070,6 +4110,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 _ => C_BUILDS,
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
+            if matches!(counter, C_BUILDS | C_REHYDRATES) {
+                WORLD_BUILDS.fetch_add(1, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             if job.top {
                 let described = Arc::new(std::mem::take(&mut job.described));

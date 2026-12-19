@@ -2221,15 +2221,43 @@ extern "C" fn first_person_select() {
     )
 }
 
-/// Detours the title's camera selector in the image at `base`, if it is a
-/// build we have it for: the `first_person` option (the settings file, the
-/// menu's row, F7) then switches the title's first-person view. Call
-/// before the title runs.
+/// Returns true when the selector hook must not be installed.
+fn install_first_person_prompt(
+    disabled: bool,
+    install: impl FnOnce() -> Result<(), larp_hle::firstperson::native::InstallError>,
+) -> bool {
+    if disabled {
+        tracing::info!("first-person: native prompt disabled (LARP_NO_FIRST_PERSON_PROMPT); using F7 and settings");
+        return false;
+    }
+    match install() {
+        Ok(()) => true,
+        Err(e) if e.rolled_back => {
+            tracing::warn!("first-person prompt unavailable; using F7 and settings: {}", e.message);
+            false
+        }
+        Err(e) => {
+            tracing::error!("first-person prompt hook could not be rolled back: {}", e.message);
+            true
+        }
+    }
+}
+
+/// Install the native camera prompt, or fall back to the camera-selector
+/// hook, before the title runs.
 pub fn first_person(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
         tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
         return;
     };
+    if let Some(prompt) = &p.native_prompt
+        && install_first_person_prompt(larp_core::switch::on("LARP_NO_FIRST_PERSON_PROMPT"), || {
+            // SAFETY: the title image is hash-identified and its threads have not started.
+            unsafe { larp_hle::firstperson::native::install(base, prompt) }
+        })
+    {
+        return;
+    }
     FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
     FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
     let f = &p.select;
@@ -2240,6 +2268,30 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
+#[cfg(test)]
+mod first_person_prompt_tests {
+    use super::install_first_person_prompt;
+    use larp_hle::firstperson::native::InstallError;
+
+    #[test]
+    fn disabled_prompt_skips_native_install_and_uses_selector() {
+        assert!(!install_first_person_prompt(true, || panic!("native install must be skipped")));
+    }
+
+    #[test]
+    fn enabled_prompt_uses_selector_only_after_safe_failure() {
+        assert!(install_first_person_prompt(false, || Ok(())));
+        assert!(!install_first_person_prompt(false, || Err(InstallError {
+            message: "test".into(),
+            rolled_back: true,
+        })));
+        assert!(install_first_person_prompt(false, || Err(InstallError {
+            message: "test".into(),
+            rolled_back: false,
+        })));
     }
 }
 
@@ -2783,10 +2835,11 @@ mod backbuffer_budget_tests {
 
     #[test]
     fn budgets_at_16_10_hold_the_larger_ui_plane() {
-        // The output's two buffers and the UI plane's two at 3840x2400 (30x19 tiles of 64 KiB).
+        // The output's two buffers and the UI plane's two at 3840x2400 (30x19 tiles of 64 KiB);
+        // at that output the plane is 3878x2424 (31x19).
         assert_eq!(backbuffer_budget_for(2560, 1600, false), Some(0x0680_0000));
         assert_eq!(backbuffer_budget_for(1920, 1200, false), Some(0x05A0_0000));
-        assert_eq!(backbuffer_budget_for(3840, 2400, false), Some(0x0900_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2400, false), Some(0x0920_0000));
     }
 
     #[test]

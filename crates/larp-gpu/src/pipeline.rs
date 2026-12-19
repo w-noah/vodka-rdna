@@ -159,27 +159,33 @@ pub(crate) fn shed_dxil() {
 }
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    shared_shader(stage, blake3::hash(bytes), std::borrow::Cow::Borrowed(bytes))
+}
+
+fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: std::borrow::Cow<'_, [u8]>) -> Arc<Shader> {
+    use std::collections::hash_map::Entry;
+
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
+    match shaders.get_or_insert_with(HashMap::new).entry(*full.as_bytes()) {
+        Entry::Occupied(entry) => Arc::clone(entry.get()),
+        Entry::Vacant(entry) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
+            let shader = Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
-                container: bytes.to_vec(),
+                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
+                shadow: crate::cullfirst::shadow_container(&bytes),
+                container: bytes.into_owned(),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
-                shadow: crate::cullfirst::shadow_container(bytes),
-            })
-        })
-        .clone()
+            });
+            entry.insert(Arc::clone(&shader));
+            shader
+        }
+    }
 }
 
 /// A translated shader and the console resources its code reads.
@@ -1154,6 +1160,12 @@ pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
+mod offline;
+
+pub use offline::{
+    OfflineReplay, ReplayReport, check_cache_available, check_recorded_list,
+    check_shader_cache_available, ensure_offline, offline_cache_lease,
+};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

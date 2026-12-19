@@ -2474,6 +2474,134 @@ fn count_draw() {
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
+// Validate against the resource named by the title before looking up a
+// shadow by address. A neighboring resource can also have a valid shadow.
+fn indirect_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
+}
+
+fn indirect_address_with_policy(
+    base: u64,
+    width: u64,
+    offset: u64,
+    bytes: u64,
+    reject_out_of_range: bool,
+) -> Option<u64> {
+    if reject_out_of_range {
+        return indirect_address(base, width, offset, bytes);
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
+}
+
+fn reject_indirect_ranges_value(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        )
+    })
+}
+
+fn reject_indirect_ranges() -> bool {
+    static REJECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REJECT.get_or_init(|| {
+        reject_indirect_ranges_value(std::env::var("LARP_REJECT_INDIRECT_RANGES").ok().as_deref())
+    })
+}
+
+fn indirect_kind(args: &[[u32; 4]]) -> Option<u32> {
+    const DISPATCH: u32 = 2;
+    const DISPATCH_SINGLE: u32 = 105;
+    match args {
+        [[DISPATCH_SINGLE, ..]] => Some(DISPATCH),
+        [[kind, ..]] => Some(*kind),
+        _ => None,
+    }
+}
+
+fn rejected_range(
+    reject_out_of_range: bool,
+    argument_bytes: Option<u64>,
+    address: Option<u64>,
+    count_is_null: bool,
+    counter: Option<u64>,
+) -> bool {
+    reject_out_of_range
+        && argument_bytes.is_some()
+        && (address.is_none() || (!count_is_null && counter.is_none()))
+}
+
+#[cfg(test)]
+mod indirect_range_tests {
+    use super::{
+        indirect_address, indirect_address_with_policy, indirect_kind,
+        reject_indirect_ranges_value, rejected_range,
+    };
+
+    #[test]
+    fn mesh_records_must_fit_the_original_buffer() {
+        // The next buffer starts at 0x1020 in the same allocation.
+        assert_eq!(indirect_address(0x1000, 32, 8, 2 * 12), Some(0x1008));
+        assert_eq!(indirect_address(0x1000, 32, 12, 2 * 12), None);
+        assert_eq!(indirect_address(0x1000, 32, 32, 12), None);
+    }
+
+    #[test]
+    fn count_requires_a_complete_aligned_word() {
+        assert_eq!(indirect_address(0x2000, 8, 4, 4), Some(0x2004));
+        assert_eq!(indirect_address(0x2000, 8, 2, 4), None);
+        assert_eq!(indirect_address(0x2000, 7, 4, 4), None);
+    }
+
+    #[test]
+    fn invalid_offsets_cannot_wrap_into_another_buffer() {
+        assert_eq!(indirect_address(0x1000, 32, u64::MAX - 3, 12), None);
+        assert_eq!(indirect_address(u64::MAX - 7, 16, 4, 12), None);
+    }
+
+    #[test]
+    fn range_rejection_can_be_disabled_without_pointer_overflow() {
+        assert_eq!(
+            indirect_address_with_policy(0x1000, 16, 20, 12, false),
+            Some(0x1014)
+        );
+        assert_eq!(
+            indirect_address_with_policy(u64::MAX - 7, 16, 4, 12, false),
+            None
+        );
+        assert!(reject_indirect_ranges_value(None));
+        assert!(reject_indirect_ranges_value(Some("1")));
+        assert!(!reject_indirect_ranges_value(Some(" OFF ")));
+        assert!(!reject_indirect_ranges_value(Some("0")));
+    }
+
+    #[test]
+    fn execute_indirect_maps_single_dispatch_and_warns_only_for_valid_layout_ranges() {
+        assert_eq!(indirect_kind(&[[105, 0, 0, 0]]), Some(2));
+        assert_eq!(indirect_kind(&[[2, 0, 0, 0]]), Some(2));
+        assert_eq!(indirect_kind(&[[105, 0, 0, 0], [0, 0, 0, 0]]), None);
+        let kind = indirect_kind(&[[105, 0, 0, 0]]).unwrap();
+        assert_eq!(crate::indirect::record_bytes(kind, 12, 1), Some(12));
+        assert!(rejected_range(true, Some(12), None, true, None));
+        assert!(!rejected_range(true, None, None, true, None));
+        assert!(!rejected_range(false, Some(12), None, true, None));
+        assert!(!rejected_range(
+            true,
+            Some(12),
+            Some(0x1000),
+            false,
+            Some(0x2000)
+        ));
+    }
+}
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -2497,28 +2625,75 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    if max == 0 {
+        return;
+    }
+    const DISPATCH: u32 = 2;
+    let kind = indirect_kind(args);
+    let argument_bytes = kind.and_then(|kind| crate::indirect::record_bytes(kind, stride, max));
+    let reject_ranges = reject_indirect_ranges();
+    let argument_buffer = crate::resource::buffer_bytes(arguments);
+    let address = argument_bytes.and_then(|bytes| {
+        argument_buffer.and_then(|(p, width)| {
+            indirect_address_with_policy(p as u64, width, offset, bytes, reject_ranges)
+        })
+    });
+    let count_buffer = crate::resource::buffer_bytes(count);
+    let counter = count_buffer.and_then(|(p, width)| {
+        indirect_address_with_policy(p as u64, width, count_offset, 4, reject_ranges)
+    });
+    let rejected_range = rejected_range(
+        reject_ranges,
+        argument_bytes,
+        address,
+        count.is_null(),
+        counter,
+    );
+    if rejected_range {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                signature = ?args,
+                stride,
+                max,
+                argument_offset = offset,
+                argument_bytes = ?argument_bytes,
+                argument_width = ?argument_buffer.map(|(_, width)| width),
+                count_offset,
+                count_width = ?count_buffer.map(|(_, width)| width),
+                "ExecuteIndirect rejected a range outside its source buffer"
+            );
+        }
+    }
     let mut ran = false;
-    if let ([[kind, ..]], Some(address)) = (args, address)
+    if let (Some(kind), Some(address)) = (kind, address)
         && (count.is_null() || counter.is_some())
     {
-        const DISPATCH: u32 = 2;
-        const DISPATCH_SINGLE: u32 = 105;
-        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
         });
-    } else {
+    } else if rejected_range {
+        if let Some(kind) = kind {
+            with_state(this, |list, s| {
+                ran = s.execute_indirect(list, (kind, stride, max), u64::MAX, None);
+                if kind != DISPATCH {
+                    s.queried(list, ran);
+                }
+            });
+        }
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
+            "indirect signature {args:?}: valid argument range {}, valid count range {}",
             address.is_some(),
             count.is_null() || counter.is_some()
         ));
+    } else if let Some(kind) = kind
+        && kind != DISPATCH
+    {
+        with_state(this, |list, s| s.queried(list, false));
     }
     if ran {
         return;

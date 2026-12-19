@@ -164,6 +164,22 @@ pub(crate) fn on_pad_activity() {
     *lock(&DRAG) = None;
 }
 
+/// Whether keys newly down (`pressed`, virtual keys) take the map cursor
+/// back from the mouse: a keyboard key while the mouse is the menus'
+/// (`mode`). Mouse buttons are never keys here, bound or not.
+fn keys_take_cursor(mode: UiMode, pressed: &[u8]) -> bool {
+    mode != UiMode::None && pressed.iter().any(|vk| !matches!(vk, 1..=6))
+}
+
+/// Keyboard keys went down (`pressed`): on the map or a menu the keyboard
+/// navigates now, so the map cursor yields as it does to a pad
+/// ([`on_pad_activity`]) until the mouse moves again.
+pub(crate) fn on_key_press(mode: UiMode, pressed: &[u8]) {
+    if keys_take_cursor(mode, pressed) {
+        on_pad_activity();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Held {
     down: bool,
@@ -481,5 +497,24 @@ mod tests {
         on_pad_activity();
         assert!(!map_cursor_active());
         assert_eq!(ZOOM_WHEEL.load(Ordering::Relaxed), 0);
+
+        set_map_cursor_active(true);
+        on_key_press(UiMode::Map, &[0x28]);
+        assert!(!map_cursor_active());
+    }
+
+    #[test]
+    fn keyboard_keys_not_mouse_buttons_take_map_cursor_on_menus() {
+        // Arrows, Enter, W on the map and a menu.
+        for vk in [0x25, 0x28, 0x0D, b'W'] {
+            assert!(keys_take_cursor(UiMode::Map, &[vk]), "vk {vk:#x}");
+            assert!(keys_take_cursor(UiMode::Menu, &[vk]), "vk {vk:#x}");
+        }
+        // In the world the mouse is not the menus'.
+        assert!(!keys_take_cursor(UiMode::None, &[0x28]));
+        // Mouse buttons (left, right, middle, side), even when bound.
+        assert!(!keys_take_cursor(UiMode::Map, &[1, 2, 4, 5, 6]));
+        assert!(!keys_take_cursor(UiMode::Map, &[]));
+        assert!(keys_take_cursor(UiMode::Map, &[1, 0x26]));
     }
 }

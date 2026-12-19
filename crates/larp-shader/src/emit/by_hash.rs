@@ -783,3 +783,72 @@ mod tiled_shadow_tests {
         }
     }
 }
+
+/// The water temporal resolve's and the fog ray coordinates' rules (ported from
+/// larp-more-better v0.6.3): they keep to their stretches, and every branch they write lands
+/// where its comment says.
+#[cfg(test)]
+mod water_fog_tests {
+    use super::{CODE, Code, S_NOP};
+
+    const WATER: (usize, u64) = (78528, 0x50dd_1599_dd20_8467);
+    const FOG: (usize, u64) = (2240, 0x344d_95a2_00f6_26b7);
+
+    fn rules(key: (usize, u64)) -> Vec<&'static Code> {
+        CODE.iter().filter(|r| (r.len, r.fnv) == key).collect()
+    }
+
+    /// The program's code, all `s_nop` with `s_endpgm` at `end`, after the rules for `key`.
+    fn patched(key: (usize, u64), end: usize) -> Vec<u8> {
+        let mut code: Vec<u8> = std::iter::repeat_n(S_NOP.to_le_bytes(), key.0 / 4).flatten().collect();
+        code[end..end + 4].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+        for rule in rules(key) {
+            let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+            for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+                code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        code
+    }
+
+    /// Where an `s_cbranch_*`/`s_branch` (SOPP) word at `at` lands.
+    fn target(code: &[u8], at: usize) -> usize {
+        let word = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        assert_eq!(word >> 23, 0x17f, "SOPP at {at:#x}");
+        (at as i64 + 4 + 4 * i64::from(word as u16 as i16)) as usize
+    }
+
+    #[test]
+    fn the_rules_keep_to_their_stretches() {
+        for (key, count) in [(WATER, 5), (FOG, 4)] {
+            let rules = rules(key);
+            assert_eq!(rules.len(), count, "{:016x}", key.1);
+            let mut taken = vec![false; key.0];
+            for r in rules {
+                assert!(r.every_host);
+                assert_eq!((r.from % 4, r.to % 4), (0, 0));
+                assert!(4 * r.words.len() <= r.to - r.from && r.to <= key.0);
+                assert!(!taken[r.from..r.to].contains(&true), "{:#x}", r.from);
+                taken[r.from..r.to].fill(true);
+            }
+        }
+    }
+
+    #[test]
+    fn the_branches_land_where_they_say() {
+        let water = patched(WATER, 0x131d4);
+        assert_eq!(target(&water, 0x11e98), 0x11f48); // s_cbranch_vccnz: the reconstruction
+        assert_eq!(target(&water, 0x13048), 0x131d4); // s_cbranch_scc1: s_endpgm
+        let fog = patched(FOG, 0x7b4);
+        assert_eq!(target(&fog, 0x708), 0x7b4); // s_cbranch_execz: the exit
+        assert_eq!(target(&fog, 0x758), 0x7b4); // the bounds check's exit
+    }
+
+    #[test]
+    fn the_patched_code_decodes() {
+        for (key, end) in [(WATER, 0x131d4), (FOG, 0x7b4)] {
+            let code = patched(key, end);
+            crate::gfx10::decode(&code).unwrap_or_else(|e| panic!("{:016x}: {e:?}", key.1));
+        }
+    }
+}

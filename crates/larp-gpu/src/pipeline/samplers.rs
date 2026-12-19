@@ -173,6 +173,10 @@ pub(crate) fn take_run_own() -> bool {
     RUN_OWN.replace(false)
 }
 
+pub(super) fn run_own() -> bool {
+    RUN_OWN.get()
+}
+
 /// What [`places`] puts in this run's names, for the identity of the
 /// pipelines' warm manifest (`super::manifest`): nothing where the order does
 /// not matter, the places of [`TITLE`] when [`prime`] made it whole, or this

@@ -166,7 +166,7 @@ select:disabled {
   font-style: italic;
   font-weight: 900;
   font-stretch: 118%;
-  font-size: 30px;
+  font-size: 20px;
   line-height: 0.86;
   letter-spacing: -0.02em;
   text-transform: uppercase;
@@ -1109,6 +1109,64 @@ select:disabled {
   width: 232px;
 }
 
+.setting-row.env-presets-row {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.env-preset-grid.setting-control-cell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.env-preset-row {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  align-items: center;
+  gap: 18px;
+}
+
+@media (max-width: 700px) {
+  .env-preset-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding-bottom: 8px;
+  }
+}
+
+.env-preset.btn.sm {
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 60px;
+  padding: 10px 12px;
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+  white-space: normal;
+}
+
+.env-preset.btn.ghost {
+  background: var(--raise);
+  color: var(--fg);
+}
+
+.env-preset.btn.ghost:hover:not(:disabled) {
+  background: var(--raise-hi);
+}
+
+.env-preset-key {
+  max-width: 100%;
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  opacity: 0.75;
+}
+
 .adv-section-title,
 .adv-group-title {
   font-family: var(--font-sans);
@@ -1356,6 +1414,10 @@ select:disabled {
     --rail-width: 186px;
   }
 
+  .wordmark-name {
+    font-size: 16px;
+  }
+
   .canvas-inner {
     padding: 24px 26px 22px;
   }
@@ -1381,7 +1443,9 @@ select:disabled {
   }
 
   .wordmark-name {
-    font-size: 15px;
+    font-size: 10px;
+    font-stretch: 100%;
+    text-align: center;
   }
 
   .wordmark-by,

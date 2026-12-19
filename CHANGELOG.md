@@ -1,8 +1,13 @@
 # Changelog
 
-## 1.4.2-pre.2-ds.1 — DualSense Parity 保持 parity 1.3（上游 v1.4.2-pre.2 全量并入）
+## 1.4.2-ds.1 — DualSense Parity 保持 parity 1.3（上游 v1.4.2 正式版全量并入，含 NR 神经渲染）
 
-> 本 fork 版 **1.4.2-pre.2-ds.1**：上游 v1.4.1 正式版至 v1.4.2-pre.2 全量并入（CPU 规模编译线程、jaxe 分支内存优化、RX 9000 显存调优等），DualSense Parity 保持 parity 1.3（SDL 独占手柄、扳机/灯条/扬声器/PadHaptics、R2 notch、自适应限速、PS5 震动曲线、引擎触觉、触摸板地图手势）不变。
+> 本 fork 版 **1.4.2-ds.1**：上游 v1.4.2-pre.2 之后的 pre.3、pre.4 与正式版 v1.4.2 全部并入（AMD 着色器提速、RDNA 4 ray-query 崩溃修复、十二个替换着色器内建进可执行文件、画质修复、Prepare Shaders 预编译游戏管线、FSR 4/3.1 版本选项、XeSS 帧生成在非 N 卡默认、VI-Ultrawide 0.1.11、native/nr 神经渲染），DualSense Parity 保持 parity 1.3 不变（SDL 独占手柄、扳机/灯条/扬声器/PadHaptics、R2 notch、自适应限速、PS5 震动曲线、引擎触觉、触摸板地图手势）。
+>
+> 上游换了着色器翻译器与十二个替换着色器，更新后请先在启动器里跑一次 **Prepare Shaders**，否则第一次进游戏会明显变慢。
+>
+> 神经渲染需要另下本版附带的 `vodka-nr-win64.zip`（解到 `vodka.exe` 旁），模型仍要自己用 `dlssnr_extract_model.exe` 从本机的 nvngx DLL 提取，包内不含任何 NVIDIA 文件。
+
 
 ## 1.4.2-pre.2 — CPU-sized compile workers, launcher CPU display, memory savings from the jaxe fork, RX 9000 memory tuning
 

@@ -28,29 +28,49 @@ pub fn game_exe(configured: &Path, optimized: bool) -> PathBuf {
     pick(configured, optimized, runs_zen5())
 }
 
+/// Why `game_exe` starts the general build although the setting is on and
+/// this CPU runs the Zen 5 one (its file is missing, or it is another
+/// release), for the session log; `None` when there is nothing to say (#232).
+pub fn zen5_fallback(configured: &Path, optimized: bool) -> Option<String> {
+    choose(configured, optimized, runs_zen5()).err()
+}
+
 fn pick(configured: &Path, optimized: bool, zen5: bool) -> PathBuf {
+    choose(configured, optimized, zen5).unwrap_or_else(|_| configured.to_path_buf())
+}
+
+/// The program to start (`Ok`, the general build too when the Zen 5 one is
+/// not asked for), or why the Zen 5 build was asked for and is not used.
+fn choose(configured: &Path, optimized: bool, zen5: bool) -> Result<PathBuf, String> {
     if !optimized || !zen5 {
-        return configured.to_path_buf();
+        return Ok(configured.to_path_buf());
     }
     let general = configured
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case(GENERAL));
     if !general {
-        return configured.to_path_buf();
+        return Ok(configured.to_path_buf());
     }
     let sibling = configured.with_file_name(ZEN5);
-    if sibling.is_file() && same_release(configured, &sibling) {
-        sibling
-    } else {
-        configured.to_path_buf()
+    if !sibling.is_file() {
+        return Err(format!(
+            "Zen 5 build not used: {ZEN5} is not beside {GENERAL} ({}). Starting {GENERAL}; reinstall the release to get it, or turn off Zen 5 Optimized Build in Settings.",
+            sibling.display()
+        ));
     }
-}
-
-/// Whether both programs carry the same release build ID. A development build
-/// (`dev`) or an unreadable file never matches.
-fn same_release(a: &Path, b: &Path) -> bool {
-    matches!((build_id(a), build_id(b)), (Some(x), Some(y)) if x == y)
+    let (ours, theirs) = (build_id(configured), build_id(&sibling));
+    match (&ours, &theirs) {
+        (Some(x), Some(y)) if x == y => Ok(sibling),
+        _ => {
+            let id = |id: &Option<String>| id.clone().unwrap_or_else(|| "none (a development build?)".into());
+            Err(format!(
+                "Zen 5 build not used: {ZEN5} is not the same release as {GENERAL} (build {} vs {}). Starting {GENERAL}; copy both from the same release, or turn off Zen 5 Optimized Build in Settings.",
+                id(&theirs),
+                id(&ours)
+            ))
+        }
+    }
 }
 
 /// The one release build ID (`VODKA-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`)
@@ -203,5 +223,29 @@ mod tests {
         // Case does not matter on Windows.
         let upper = dir.path().join("VODKA.EXE");
         assert_eq!(pick(&upper, true, true), dir.path().join(ZEN5));
+    }
+
+    #[test]
+    fn says_why_the_zen5_build_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let general = dir.path().join(GENERAL);
+        std::fs::write(&general, program(RELEASE)).unwrap();
+        let missing = choose(&general, true, true).unwrap_err();
+        assert!(missing.contains("is not beside"), "{missing}");
+        let zen5 = dir.path().join(ZEN5);
+        std::fs::write(&zen5, program(OLDER)).unwrap();
+        let other = choose(&general, true, true).unwrap_err();
+        assert!(other.contains(&format!("build {OLDER} vs {RELEASE}")), "{other}");
+        std::fs::write(&zen5, program("dev")).unwrap();
+        let dev = choose(&general, true, true).unwrap_err();
+        assert!(dev.contains("none (a development build?)"), "{dev}");
+        // Nothing to say when the Zen 5 build is used or was not asked for.
+        std::fs::write(&zen5, program(RELEASE)).unwrap();
+        assert_eq!(choose(&general, true, true), Ok(zen5));
+        std::fs::remove_file(dir.path().join(ZEN5)).unwrap();
+        assert_eq!(choose(&general, false, true), Ok(general.clone()));
+        assert_eq!(choose(&general, true, false), Ok(general.clone()));
+        let test_build = dir.path().join("vodka-test.exe");
+        assert_eq!(choose(&test_build, true, true), Ok(test_build.clone()));
     }
 }

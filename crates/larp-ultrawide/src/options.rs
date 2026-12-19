@@ -2,13 +2,14 @@
 use crate::sys::dll_dir;
 
 const INI_NAME: &str = "uw-options.ini";
+pub const SAFEZONE_VANILLA_MIN: f64 = 0.93;
 const HEADER: &str = "// Ultrawide options for VIctory. Edit, save, then start the game again.
-// Anything left empty (or missing) is ignored: its effect is simply not applied.
+// Anything left empty (or missing) is ignored, except safezone_min_x, which defaults to 0.5.
 // This file is created once; updates only add options that are missing, they never change your values.
 ";
 
 /// (first key, text): one block per option, so an older file can be topped up with the ones it lacks.
-const BLOCKS: [(&str, &str); 10] = [
+const BLOCKS: [(&str, &str); 11] = [
     ("auto_res", "
 // Automatic resolution: true = while res_x and res_y below are empty, use the monitor's own resolution (the HUD
 // and menus scale to it). false or empty = off (the game keeps its own resolution).
@@ -42,6 +43,14 @@ fov_scale =
 // HUD and menu size. Empty or 1 = 4K proportions (the UI laid out as if the screen were 2160 tall, which is what
 // it is designed for), 0.8 = 20% smaller, 2 = twice as large (0.8 - 2). Needs a resolution (auto_res or res_x/res_y).
 hud_scale =
+"),
+    ("safezone_min_x", "
+// Safe zone slider minimums (0.1 - 0.93). Lowers the in-game Settings -> Display -> Safe Zone floor from 0.93
+// independently per axis (e.g. safezone_min_x = 0.5 allows centering the HUD to 16:9 on 32:9, 0.25 on 64:9).
+// Horizontal: empty or missing defaults to 0.5; set 0.93 to keep the game's floor.
+// Vertical: empty or missing keeps the game's 0.93 floor.
+safezone_min_x = 0.5
+safezone_min_y =
 "),
     ("loading_art", "
 // Loading screen artwork on screens that are not 16:9. fit = the whole picture with black bars at the sides,
@@ -149,6 +158,8 @@ pub struct Options {
     pub auto_res: bool,
     pub fov: Option<f64>,
     pub hud_scale: Option<f64>,
+    pub safezone_min_x: Option<f64>,
+    pub safezone_min_y: Option<f64>,
     pub disable_upscaling: DisableUpscaling,
     pub ignore_gamever: bool,
     pub borderless: Borderless,
@@ -187,6 +198,15 @@ pub fn options() -> Options {
 
 /// VODKA: [`options`], auto_res left out unless `auto` (a size given in its place, [`hosted`]).
 pub fn options_with(auto: bool) -> Options {
+    options_with_mode(auto, true)
+}
+
+/// VODKA: reads options for [`hosted`] so it can resolve LarpCity's own output setting together with its supplied size.
+pub fn options_for_hosted(auto: bool) -> Options {
+    options_with_mode(auto && larp_own_resolution().is_none(), false)
+}
+
+fn options_with_mode(auto: bool, standalone: bool) -> Options {
     let path = dll_dir().join(INI_NAME);
     let mut text = std::fs::read_to_string(&path).ok();
     if let Some(migrated) = text.as_deref().and_then(migrate_disable_fsr) {
@@ -205,6 +225,11 @@ pub fn options_with(auto: bool) -> Options {
         text = Some(out);
     }
     let mut o = parse(&text.unwrap_or_default());
+    if standalone && let Some(own_res) = larp_own_resolution() {
+        eprintln!("uw: larp's own resolution is set ({own_res}): VI-Ultrawide leaves the resolution, HUD and menus to larp. \
+            Set resolution = default in larp's settings.ini to use VI-Ultrawide's instead.");
+        leave_resolution_to_larp(&mut o);
+    }
     if auto && o.res.is_none() && o.auto_res {
         o.res = screen_size();
         match o.res {
@@ -212,19 +237,70 @@ pub fn options_with(auto: bool) -> Options {
             None => eprintln!("uw: auto_res: monitor size unknown or out of range; resolution left alone"),
         }
     }
+    if standalone {
+        fit_larpcity_series_s(&mut o);
+    }
     o
 }
 
 /// VODKA: the options of a hosted start (`crate::start_hosted`): the ini's (`ini`, read with the Ultrawide toggle)
-/// or none, `res` (VODKA's Resolution option, a size the title does not list) in place of the ini's own size, and
-/// `hosted` set, so the capacities VODKA sizes from the output are not patched here whichever way the size came.
+/// or none, `res` (VODKA's Resolution option, a size the title does not list) in place of the ini's own size unless
+/// larp's own resolution is set, and `hosted` set, so VODKA's capacities are not patched here.
 pub fn hosted(ini: Option<Options>, res: Option<(u32, u32)>) -> Options {
     let mut o = ini.unwrap_or_default();
-    if res.is_some() {
+    if let Some(own_res) = larp_own_resolution() {
+        eprintln!("uw: larp's own resolution is set ({own_res}): VI-Ultrawide leaves the resolution, HUD and menus to larp. \
+            Set resolution = default in larp's settings.ini to use VI-Ultrawide's instead.");
+        leave_resolution_to_larp(&mut o);
+    } else if res.is_some() {
         o.res = res;
     }
+    fit_larpcity_series_s(&mut o);
     o.hosted = true;
     o
+}
+
+fn leave_resolution_to_larp(o: &mut Options) {
+    o.res = None;
+    o.auto_res = false;
+}
+
+fn fit_larpcity_series_s(o: &mut Options) {
+    if let Some(res) = o.res.filter(|_| larpcity_series_s()) {
+        let fit = fit_1080(res);
+        if fit != res {
+            eprintln!("uw: LarpCity on Series S keeps its window at most 1920x1080, so {}x{} becomes {}x{} (same shape)", res.0, res.1, fit.0, fit.1);
+            o.res = Some(fit);
+        }
+    }
+}
+
+/// LarpCity (its larp.exe has the "unexpected SDR mode" check upstream larp lacks) started with `--console series-s`:
+/// with its resolution at default it caps the swap chain at 1920x1080, which squeezed a wider output into 16:9.
+fn larpcity_series_s() -> bool {
+    std::env::args().any(|a| a.eq_ignore_ascii_case("series-s"))
+        && std::env::current_exe().and_then(std::fs::read).is_ok_and(|b| b.windows(19).any(|w| w == b"unexpected SDR mode"))
+}
+
+/// The largest even size of the same shape inside 1920x1080.
+fn fit_1080((w, h): (u32, u32)) -> (u32, u32) {
+    let k = (1920.0 / w as f64).min(1080.0 / h as f64).min(1.0);
+    let even = |v: u32| (v as f64 * k / 2.0).round() as u32 * 2;
+    if k < 1.0 { (even(w), even(h)) } else { (w, h) }
+}
+
+/// larp's `resolution` (LARP_RESOLUTION, else `data/7952987A/settings.ini` beside `bin`) when it is set.
+fn larp_own_resolution() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let v = std::env::var("LARP_RESOLUTION").ok().or_else(|| {
+        let ini = std::fs::read_to_string(exe.parent()?.parent()?.join("data").join("7952987A").join("settings.ini")).ok()?;
+        value(&ini, "resolution")
+    })?;
+    larp_sets_output(&v).then_some(v)
+}
+
+fn larp_sets_output(v: &str) -> bool {
+    !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "default")
 }
 
 /// The primary monitor's size in pixels, if it is inside the range res_x/res_y accept.
@@ -269,6 +345,13 @@ fn parse(text: &str) -> Options {
     let fov = number(text, "fov_scale", 0.5, 2.0).filter(|f| (f - 1.0).abs() > 1e-6);
     // below 0.8 menu panels shrink but their text doesn't (pause labels get cut off)
     let hud_scale = number(text, "hud_scale", 0.8, 2.0);
+    let safezone_min_x = match value(text, "safezone_min_x") {
+        None => Some(0.5),
+        Some(_) => number(text, "safezone_min_x", 0.1, SAFEZONE_VANILLA_MIN)
+            .filter(|v| (v - SAFEZONE_VANILLA_MIN).abs() > 1e-6),
+    };
+    let safezone_min_y = number(text, "safezone_min_y", 0.1, SAFEZONE_VANILLA_MIN)
+        .filter(|v| (v - SAFEZONE_VANILLA_MIN).abs() > 1e-6);
     let (auto_res, ignore_gamever) = (on("auto_res"), on("ignore_gamever"));
     let disable_upscaling = match value(text, if has_key(text, "disable_upscaling") { "disable_upscaling" } else { "disable_fsr" })
         .map(|v| v.to_ascii_lowercase())
@@ -287,12 +370,64 @@ fn parse(text: &str) -> Options {
             false
         }
     };
-    Options { res, auto_res, fov, hud_scale, disable_upscaling, ignore_gamever, borderless, loading_fill, hosted: false }
+    Options { res, auto_res, fov, hud_scale, safezone_min_x, safezone_min_y, disable_upscaling, ignore_gamever, borderless, loading_fill, hosted: false }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v011_safezone_minimums_are_independent_and_vanilla_values_stay_off() {
+        let defaults = parse(&missing(None));
+        assert_eq!(defaults.safezone_min_x, Some(0.5));
+        assert!(defaults.safezone_min_y.is_none());
+        let o = parse("safezone_min_x = 0.5\nsafezone_min_y = 0.8\n");
+        assert_eq!(o.safezone_min_x, Some(0.5));
+        assert_eq!(o.safezone_min_y, Some(0.8));
+        assert!(parse("safezone_min_x = 0.93\n").safezone_min_x.is_none());
+        assert!(parse("safezone_min_x = 0.09\nsafezone_min_y = 0.94\n").safezone_min_x.is_none());
+        assert!(parse("safezone_min_x = 0.09\nsafezone_min_y = 0.94\n").safezone_min_y.is_none());
+    }
+
+    #[test]
+    fn horizontal_safezone_defaults_apply_to_existing_blank_files() {
+        for text in ["", "safezone_min_x =\n", "safezone_min_x = // default\n"] {
+            let o = parse(text);
+            assert_eq!(o.safezone_min_x, Some(0.5));
+            assert!(o.safezone_min_y.is_none());
+        }
+        assert_eq!(parse("safezone_min_x = 0.7\n").safezone_min_x, Some(0.7));
+        assert!(parse("safezone_min_x = invalid\n").safezone_min_x.is_none());
+        let old = "auto_res = true\nsafezone_min_x = 0.7\n";
+        assert_eq!(parse(&top_up(old)).safezone_min_x, Some(0.7));
+    }
+
+    #[test]
+    fn v010_series_s_fit_preserves_shape_and_resolution_floor() {
+        assert_eq!(fit_1080((3440, 1440)), (1920, 804));
+        assert_eq!(fit_1080((3840, 1080)), (1920, 540));
+        assert_eq!(fit_1080((1920, 810)), (1920, 810));
+    }
+
+    #[test]
+    fn v010_larp_own_resolution_is_only_set_when_not_default() {
+        for value in ["auto", "3440x1440", "5120x1440", "1920x1080"] {
+            assert!(larp_sets_output(value), "{value}");
+        }
+        for value in ["default", " Default ", ""] {
+            assert!(!larp_sets_output(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn v010_larp_own_resolution_leaves_other_options_intact() {
+        let mut o = parse("auto_res = true\nres_x = 3440\nres_y = 1440\nfov_scale = 1.2\nsafezone_min_x = 0.5\n");
+        leave_resolution_to_larp(&mut o);
+        assert!(o.res.is_none() && !o.auto_res);
+        assert_eq!(o.fov, Some(1.2));
+        assert_eq!(o.safezone_min_x, Some(0.5));
+    }
 
     #[test]
     fn screen_size_leaves_the_threads_dpi_awareness_as_it_was() {
@@ -303,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_text_only_turns_on_auto_res() {
+    fn the_shipped_text_turns_on_auto_res_and_horizontal_safezone() {
         let o = parse(&missing(None));
         assert!(o.auto_res && o.res.is_none() && o.fov.is_none() && o.borderless == Borderless::Off && o.disable_upscaling == DisableUpscaling::Off);
         assert_eq!(parse("disable_upscaling = full\n").disable_upscaling, DisableUpscaling::Full);
@@ -312,6 +447,8 @@ mod tests {
         assert_eq!(parse("disable_upscaling = true\n").disable_upscaling, DisableUpscaling::Full);
         assert_eq!(parse("disable_fsr = true\n").disable_upscaling, DisableUpscaling::Full);
         assert_eq!(parse("disable_fsr =\n").disable_upscaling, DisableUpscaling::Off);
+        assert_eq!(o.safezone_min_x, Some(0.5));
+        assert!(o.safezone_min_y.is_none());
         assert!(!parse("auto_res =\n").auto_res && !parse("auto_res = false\n").auto_res);
         assert!(!o.ignore_gamever && parse("ignore_gamever = true\n").ignore_gamever);
     }

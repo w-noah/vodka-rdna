@@ -71,4 +71,48 @@ impl StaticSampler {
             max_lod,
         }
     }
+
+    /// Whether the sampler compares (D3D12 reduction type comparison, 0x80).
+    pub fn compares(&self) -> bool {
+        self.filter & 0x180 == 0x80
+    }
+
+    /// Decodes the four sampler words for an instruction that compares or not.
+    ///
+    /// A comparison replaces the 2-bit reduction type (bits 7..8): a minimum
+    /// (0x100) sampler must become comparison (0x80), not maximum (0x180), as
+    /// OR-ing 0x80 in would make it. From larp-more-better (GPL-3.0-or-later).
+    pub fn from_words_for(words: [u32; 4], compares: bool) -> Self {
+        let mut sampler = Self::from_words(words);
+        if compares {
+            sampler.filter = (sampler.filter & !0x180) | 0x80;
+        }
+        sampler
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filters(mag: u32, min: u32, mip: u32) -> u32 {
+        mag << 20 | min << 22 | mip << 26
+    }
+
+    #[test]
+    fn comparison_replaces_reduction_bits_instead_of_setting_maximum() {
+        let trilinear = filters(1, 1, 2);
+        let aniso = filters(2, 2, 2);
+        // Reduction field (word 0 bits 29..30): 0 standard, 1 minimum, 2 maximum.
+        for (reduction, plain) in [(0u32, 0x00), (1, 0x100), (2, 0x180)] {
+            for (f, low) in [(trilinear, 0x15), (aniso, 0x55)] {
+                let words = [reduction << 29, 0, f, 0];
+                let s = StaticSampler::from_words_for(words, false);
+                assert_eq!(s.filter, low | plain);
+                let c = StaticSampler::from_words_for(words, true);
+                assert_eq!(c.filter, low | 0x80, "reduction {reduction}");
+                assert!(c.compares());
+            }
+        }
+    }
 }

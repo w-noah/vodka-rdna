@@ -292,6 +292,18 @@ mod tests {
             ([3840, 2160], [492, 0, 2857, 2160])
         );
     }
+
+    #[test]
+    fn only_a_run_wide_off_keeps_amds_swap_chain_out() {
+        assert!(generation_fixed_off(Some("off")));
+        assert!(generation_fixed_off(Some(" OFF ")));
+        assert!(generation_fixed_off(Some("0")));
+        // Unset: the menu decides, and may turn it on later.
+        assert!(!generation_fixed_off(None));
+        for on in ["2x", "1", "2", "3", "4", ""] {
+            assert!(!generation_fixed_off(Some(on)), "{on}");
+        }
+    }
 }
 
 /// `ffxCreateContextDescFrameGenerationSwapChainWrapDX12`.
@@ -319,7 +331,8 @@ struct WaitForPresents {
 const SWAP_CHAIN_VERSION: u32 = 4 << 22;
 
 /// AMD's swap chain was asked for (`LARP_FSR_FG_PROXY`: `1`/`on` on, `0`/`off` off;
-/// unset: on for AMD hosts so FSR FG presents and paces through AMD's native proxy).
+/// unset: on for AMD hosts so FSR FG presents and paces through AMD's native proxy, unless
+/// frame generation is off for the whole run, [`generation_fixed_off`]).
 pub(crate) fn proxy_asked() -> bool {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_FSR_FG_PROXY").ok().as_deref().map(str::trim) {
@@ -327,7 +340,22 @@ pub(crate) fn proxy_asked() -> bool {
         Some("0" | "off" | "false") => Some(false),
         _ => None,
     });
-    asked.unwrap_or_else(larp_shader::emit::host_is_amd)
+    // Read once like LARP_FSR_FG_PROXY: the variable is fixed for the run.
+    static FIXED_OFF: OnceLock<bool> = OnceLock::new();
+    let fixed_off = || {
+        *FIXED_OFF.get_or_init(|| {
+            generation_fixed_off(std::env::var("LARP_FRAME_GENERATION").ok().as_deref())
+        })
+    };
+    asked.unwrap_or_else(|| !fixed_off() && larp_shader::emit::host_is_amd())
+}
+
+/// `LARP_FRAME_GENERATION` (`var`) fixes frame generation off for the run (the launcher's safe
+/// start sets `off`): the settings menu cannot turn it on, so AMD's swap chain would only stand
+/// between the title and the screen with nothing to generate (#162). Any other value, or none,
+/// leaves it to the menu, which may turn it on later.
+fn generation_fixed_off(var: Option<&str>) -> bool {
+    var.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
 /// The context of AMD's swap chain, once [`wrap`] made it (0: none). Kept

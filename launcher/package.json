@@ -1,11 +1,13 @@
 {
   "name": "larp-launcher",
-  "version": "1.4.2-pre.2-ds.1",
+"version": "1.4.2-ds.1",
   "private": true,
+  "packageManager": "pnpm@10.34.10+sha512.d3f54fd81d194586d220d5aeb3989e627aa3cd0ad8a26162bae2a4a6e0a4178d5e99056d8d33f63034b0633da942c7f59f843baba3716a9837a826c9aaa01e4a",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "build": "tsc --noEmit && vite build",
+    "test": "node --test",
     "tauri": "tauri"
   },
   "dependencies": {

@@ -79,6 +79,22 @@ pub(super) fn setting(key: &str) -> Option<(&'static str, &'static str)> {
             "DLSS 锐化器",
             "DLSS 锐化滤镜：AMD RCAS (防振铃+降噪，默认) 或 AMD CAS (对比度自适应微对比度)。实时生效。",
         ),
+        "fsr_version" => (
+            "FSR 版本",
+            "FSR 超分时使用的 AMD FSR 版本：FSR 4 或 FSR 3.1。默认 RX 9000 (RDNA 4) 使用 FSR 4，其余显卡使用 FSR 3.1。",
+        ),
+        "neural_rendering" => (
+            "神经渲染 (DLSS 5)",
+            "实验性功能。在 FSR 或 XeSS 输出上运行 DLSS 5 神经渲染网络。支持 RX 7000 和 RX 9000 系列，需要用你自己的 nvngx_dlssnr.dll 提取模型。",
+        ),
+        "neural_rendering_scale" => (
+            "神经渲染分辨率",
+            "设置网络的运行分辨率。数值越低，显卡负担越小，细节也越少。输出分辨率不变。",
+        ),
+        "neural_reuse" => (
+            "神经渲染帧复用",
+            "网络每运行一帧后，重建的帧数。占用更多显存，换取更高帧数；快速运动时画质下降，帧时间也不够均匀。",
+        ),
         "ray_reconstruction" => (
             "光线重建",
             "使用 DLSS 对光追反射与阴影降噪。需要 nvngx_dlssd.dll，启动时配置空间滤波器。",
@@ -111,9 +127,13 @@ pub(super) fn setting(key: &str) -> Option<(&'static str, &'static str)> {
             "景深",
             "实验性。关闭：移除景深模糊，画面全程保持清晰对焦。",
         ),
+        "swap_face_buttons" => (
+            "交换 A/B 和 X/Y",
+            "在游戏和本菜单中使用任天堂手柄的按键布局。键盘映射不变。",
+        ),
         "first_person" => (
             "第一人称视角",
-            "在步行和驾驶时切换至第一人称视角。游戏中也可按 F7 快速切换 (仅 1.0.2.1)。",
+            "在步行和驾驶时切换至第一人称视角。也可按 F7 或使用相机菜单中的第一人称提示切换 (仅 1.0.2.1)。",
         ),
         "vignette" => (
             "暗角",

@@ -8,7 +8,8 @@ Copies this fork's GitHub branches, tags and releases to the mirror on git.gtahu
 2. For each published GitHub release (drafts are skipped), creates or updates the release of the
    same tag on the mirror (title, notes, pre-release flag) and uploads every asset the mirror
    does not have yet with the same name and size. Releases are copied oldest first, so the
-   mirror's "latest" release matches GitHub's.
+   mirror's "latest" release matches GitHub's. An asset past the mirror's upload limit (100 MB) is
+   linked from the notes instead.
 
 Git uses SSH by default (the key added to the VGLALALA account on git.gtahub.st). With an https
 GitUrl, git authenticates with the token instead. Releases need an API token of that account with
@@ -49,6 +50,9 @@ $GitHubRepo = 'VGLALALA/vodka-rdna'
 $MirrorUser = 'VGLALALA'
 $MirrorApi = 'https://git.gtahub.st/api/v1/repos/VGLALALA/vodka-rdna'
 $Token = $env:GTAHUB_TOKEN
+# Cloudflare, in front of the mirror, refuses an upload past 100 MB (413). Larger files are not copied: the mirror's
+# notes link to them on GitHub instead.
+$MaxAssetBytes = 99000000
 # In Windows PowerShell 5.1, plain `curl` is Invoke-WebRequest.
 $Curl = if ($env:OS -eq 'Windows_NT') { 'curl.exe' } else { 'curl' }
 
@@ -138,10 +142,17 @@ function Copy-Release {
         return
     }
 
-    $fields = @{ tag_name = $TagName; name = $gh.name; body = $gh.body; draft = $false; prerelease = [bool]$gh.isPrerelease }
+    $body = $gh.body
+    $tooLarge = @($gh.assets | Where-Object { [int64]$_.size -gt $MaxAssetBytes })
+    if ($tooLarge) {
+        $links = $tooLarge | ForEach-Object { "- [$($_.name)]($($_.url)) ($([math]::Round($_.size / 1MB, 1)) MB)" }
+        $body = "> **Too large for this mirror, download from GitHub:**`n$($links -join "`n")`n`n$body"
+    }
+
+    $fields = @{ tag_name = $TagName; name = $gh.name; body = $body; draft = $false; prerelease = [bool]$gh.isPrerelease }
     $mirror = Invoke-Mirror GET "/releases/tags/$([Uri]::EscapeDataString($TagName))"
     if ($mirror) {
-        if ($mirror.name -ne $gh.name -or $mirror.body -ne $gh.body -or [bool]$mirror.prerelease -ne [bool]$gh.isPrerelease -or $mirror.draft) {
+        if ($mirror.name -ne $gh.name -or $mirror.body -ne $body -or [bool]$mirror.prerelease -ne [bool]$gh.isPrerelease -or $mirror.draft) {
             $mirror = Invoke-Mirror PATCH "/releases/$($mirror.id)" $fields
             Write-Host "${TagName}: release updated."
         }
@@ -153,6 +164,10 @@ function Copy-Release {
     $have = @{}
     foreach ($asset in @($mirror.assets)) { if ($asset) { $have[$asset.name] = $asset } }
     foreach ($asset in @($gh.assets)) {
+        if ([int64]$asset.size -gt $MaxAssetBytes) {
+            Write-Host "${TagName}: $($asset.name) is past the mirror's upload limit: linked from the notes."
+            continue
+        }
         $existing = $have[$asset.name]
         if ($existing -and [int64]$existing.size -eq [int64]$asset.size) { continue }
         if ($existing) {

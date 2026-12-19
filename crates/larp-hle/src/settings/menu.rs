@@ -184,6 +184,15 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         return false;
     };
 
+    if let Some(on) = crate::firstperson::native::take_change()
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+    {
+        change_without_applying(s, o, Some(usize::from(on)));
+        if s.menu.open {
+            show(s);
+        }
+    }
+
     // While listening for a rebind, capture the next keyboard key or Mouse1..Mouse5 click.
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
@@ -282,7 +291,8 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
-        change(s, o, Some(usize::from(!crate::firstperson::on())));
+        let on = crate::firstperson::native::toggle_direct();
+        change_without_applying(s, o, Some(usize::from(on)));
         if s.menu.open {
             show(s);
         }
@@ -667,6 +677,14 @@ fn act_on(s: &mut State, act: u32) {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
+    change_option(s, o, to, true);
+}
+
+fn change_without_applying(s: &mut State, o: usize, to: Pick) {
+    change_option(s, o, to, false);
+}
+
+fn change_option(s: &mut State, o: usize, to: Pick, apply: bool) {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -690,7 +708,9 @@ fn change(s: &mut State, o: usize, to: Pick) {
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
-            super::ours(def.target, to.map(|i| def.choices[i].value));
+            if apply {
+                super::ours(def.target, to.map(|i| def.choices[i].value));
+            }
             if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
                 .to_owned()
         }
@@ -1298,6 +1318,16 @@ mod tests {
             let about = wrap(def.about, (COLUMNS - 2) as usize);
             assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");
             assert!(def.about.starts_with("Experimental"), "{key}");
+            assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_neural_rendering_help_fits_the_panel() {
+        for key in ["neural_rendering", "neural_rendering_scale", "neural_reuse"] {
+            let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
+            let about = wrap(def.about, (COLUMNS - 2) as usize);
+            assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
     }

@@ -10,6 +10,10 @@
 //! source is copied beside the output. A file that fails, or is misnamed,
 //! fails the build.
 //!
+//! Those of [`GUARDED`] are built into the program instead (`src/guarded.rs`).
+//! They are compiled in `OUT_DIR`, never taken from `target/shader-replace/`:
+//! a downloaded pack there has the same names.
+//!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
 //! default, stated); validation on, which also writes the container's hash
@@ -33,6 +37,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
     replacements();
+    guarded();
     build_id();
 }
 
@@ -114,8 +119,65 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// The replacements built into the program (`src/guarded.rs`), by hash; all compute.
+const GUARDED: [&str; 12] = [
+    "306e8053bb5c7b83",
+    "3592426e3e9142d8",
+    "36f04a4ed0ad1d9b",
+    "3adb6fc86da11a5b",
+    "3d121c93c7f9a057",
+    "9ac4b1d124bf5473",
+    "a1b20bc47e3c9597",
+    "a74a0746279f960d",
+    "aeb93e0888250bd3",
+    "b58eb3ca6ee46427",
+    "be59cd593738e557",
+    "f22a76fcb967ee59",
+];
+
+/// Compiles [`GUARDED`] into `OUT_DIR`, several at a time, and writes the table that includes them.
+fn guarded() {
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let sources = PathBuf::from(manifest).join("..").join("..").join("shaders").join("replace");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let dxc = dxc();
+    let jobs = std::env::var("NUM_JOBS").ok().and_then(|n| n.parse().ok()).unwrap_or(1usize).clamp(1, GUARDED.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| {
+                while let Some(hash) = GUARDED.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let from = sources.join(format!("{hash}.compute.hlsl"));
+                    let to = out.join(format!("{hash}.compute.dxil"));
+                    if modified(&to).is_some_and(|made| Some(made) >= modified(&from)) {
+                        continue;
+                    }
+                    if let Err(e) = compile(&dxc, &from, &to, "cs_6_6") {
+                        failed.lock().unwrap().push(e);
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    assert!(failed.is_empty(), "built-in replacement shaders:\n{}", failed.join("\n"));
+    let mut table = String::from("const GUARDED: &[(&str, &[u8], &str)] = &[\n");
+    for hash in GUARDED {
+        let dxil = out.join(format!("{hash}.compute.dxil"));
+        let views = sources.join(format!("{hash}.compute.views"));
+        table += &format!("    (\"{hash}.compute\", include_bytes!({dxil:?}), include_str!({views:?})),\n");
+    }
+    table += "];\n";
+    std::fs::write(out.join("guarded.rs"), table).expect("write guarded.rs");
+}
+
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    // Read when the script runs, not with env!(): cargo reuses a build script compiled in another worktree that
+    // shares the target folder, and env!() would still name that worktree (a release build then looked for
+    // third-party sources in a deleted one).
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let repo = PathBuf::from(manifest).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
@@ -152,6 +214,9 @@ fn replacements() {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
         };
+        if GUARDED.iter().any(|hash| name.strip_prefix(hash) == Some(".compute")) {
+            continue;
+        }
         let from = modified(path);
         if kind != "hlsl" {
             let to = out.join(format!("{name}.{kind}"));

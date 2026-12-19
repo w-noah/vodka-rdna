@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use larp_shader::emit::host::{self, Host};
 use larp_shader::emit::{self, validator::Validator};
 use larp_shader::structure::{self, Atom, LaneExit};
@@ -177,17 +177,22 @@ pub fn run(
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
-    shader_replace::open().map_err(anyhow::Error::msg)?;
+    crate::guarded::open()?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
     }
-    let nvidia = std::env::var("LARP_HOST_NVIDIA").ok().is_some_and(|v| {
-        let s = v.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
-    });
-    larp_shader::emit::set_host_nvidia(nvidia);
+    // `LARP_HOST_NVIDIA=1` / `LARP_HOST_AMD=1`: as for a card of that vendor, which this command
+    // does not ask the device for.
+    let vendor = |name: &str| {
+        std::env::var(name).ok().is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+        })
+    };
+    larp_shader::emit::set_host_nvidia(vendor("LARP_HOST_NVIDIA"));
+    larp_shader::emit::set_host_amd(vendor("LARP_HOST_AMD"));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -909,6 +914,48 @@ impl Batcher {
 /// The bytes of shader containers [`prepare_shaders`] holds at once, about.
 const PREPARE_BATCH: usize = 256 << 20;
 
+fn replay_progress(done: usize, total: usize) {
+    use std::io::Write;
+    println!("PIPELINE_PROGRESS {done}/{total}");
+    let _ = std::io::stdout().flush();
+}
+
+/// Load the shader-affecting settings read-only, before any translation.
+/// An unidentified/fresh title still gets gameplay's defaults and env overrides.
+fn prepare_settings(cfg: &larp_core::Config, paths: &[PathBuf]) -> Result<bool> {
+    let mut roots = HashSet::new();
+    for path in cfg.game_dir.iter().chain(paths.iter()) {
+        let root = if path.is_file() { path.parent().unwrap_or(path) } else { path.as_path() };
+        let manifest = root.join("MicrosoftGame.config");
+        match std::fs::metadata(&manifest) {
+            Ok(_) => { roots.insert(std::fs::canonicalize(root)?); }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", manifest.display())),
+        }
+    }
+    if roots.len() > 1 {
+        eprintln!("more than one game root contains MicrosoftGame.config (set LARP_GAME_DIR); using default shader settings");
+        return larp_hle::settings::prepare_shaders(None).map(|_| false).map_err(Into::into);
+    }
+    let Some(root) = roots.into_iter().next() else {
+        return larp_hle::settings::prepare_shaders(None).map_err(Into::into);
+    };
+    let manifest = std::fs::read_to_string(root.join("MicrosoftGame.config"))?;
+    let mut title = larp_hle::runtime::Title::from_manifest(&manifest);
+    anyhow::ensure!(title.id != 0, "MicrosoftGame.config has no valid TitleId");
+    title.storage = cfg.data_dir.join(format!("{:08X}", title.id)).join("storage");
+    let settings = title.settings_file();
+    larp_hle::runtime::set_title(title);
+    // Gameplay warns about and ignores a damaged settings file; so does preparation.
+    match larp_hle::settings::prepare_shaders(Some(&settings)) {
+        Ok(found) => Ok(found),
+        Err(e) => {
+            eprintln!("ignoring unreadable shader settings at {}: {e}", settings.display());
+            larp_hle::settings::prepare_shaders(None).map(|_| false).map_err(Into::into)
+        }
+    }
+}
+
 /// Every shader container in the files under `paths`, by its bytes.
 fn each_container(paths: &[PathBuf], mut f: impl FnMut(std::borrow::Cow<'_, [u8]>)) {
     for root in paths {
@@ -933,9 +980,10 @@ fn each_container(paths: &[PathBuf], mut f: impl FnMut(std::borrow::Cow<'_, [u8]
     }
 }
 
-/// Pre-warms the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`) using
-/// the exact same host device limits, wave width, and BLAKE3 cache key as
-/// `larp run`, emitting `PROGRESS <done>/<total>` lines for the launcher.
+/// Prepares translations and, with `pipelines`, replays recorded game states
+/// through gameplay's host. `PROGRESS` counts shader containers;
+/// `PIPELINE_PROGRESS` counts completed replay attempts (including failures).
+/// Only `PIPELINE_COMPLETE` follows successful blob flush and read-back.
 pub fn prepare_shaders(
     paths: Vec<PathBuf>,
     pipelines: bool,
@@ -943,13 +991,39 @@ pub fn prepare_shaders(
 ) -> Result<()> {
     use std::io::Write as _;
 
+    // `LARP_PREPARE_PIPELINES=0` keeps shader translation but skips replay.
+    let pipelines = pipelines
+        && !matches!(std::env::var("LARP_PREPARE_PIPELINES").as_deref().map(str::trim), Ok("0" | "off" | "false"));
     let paths = crate::default_paths(paths)?;
     let cfg = larp_core::Config::load()?;
+    larp_gpu::pipeline::check_shader_cache_available(&cfg.cache_dir)?;
+    let settings_found = prepare_settings(&cfg, &paths)?;
+    let replay_enabled = if pipelines {
+        let list_found = match larp_gpu::pipeline::check_recorded_list(&cfg.cache_dir.join("pipelines")) {
+            Ok(found) => {
+                if !found { println!("PIPELINE_UNAVAILABLE missing-list"); }
+                found
+            }
+            Err(e) => {
+                eprintln!("recorded pipeline list is unusable: {e:#}");
+                println!("PIPELINE_UNAVAILABLE invalid-list");
+                false
+            }
+        };
+        if !settings_found { println!("PIPELINE_UNAVAILABLE missing-settings"); }
+        list_found && settings_found
+    } else { false };
+    let _cache_lease = replay_enabled
+        .then(|| larp_gpu::pipeline::offline_cache_lease(&cfg.cache_dir)).transpose()?;
+    if replay_enabled {
+        anyhow::ensure!(std::env::var("LARP_PREPARE_ONLY").unwrap_or_default().trim().is_empty(),
+            "LARP_PREPARE_ONLY cannot be combined with actual recorded pipeline replay");
+    }
     let cache_dir = cfg.cache_subdir("shaders")?;
     larp_hle::modules::d3d12x::use_shader_cache(cache_dir.clone());
-    shader_replace::open().map_err(anyhow::Error::msg)?;
+    crate::guarded::open()?;
     larp_hle::modules::d3d12x::prepare_host_for_cache();
-    let device = open_host(pipelines, Host::new)?.map(|h| (h, host::stub_ps()));
+    if replay_enabled { larp_gpu::pipeline::ensure_offline()?; }
 
     println!("cache_dir    {}", cache_dir.display());
     println!(
@@ -968,6 +1042,8 @@ pub fn prepare_shaders(
     // containers it names from these files, so the next start makes those
     // pipelines before the title asks (`larp_gpu::pipeline::created`).
     let pipelines_dir = cache_dir.with_file_name("pipelines");
+    // Independent of replay: missing settings (a fresh install) only turn the
+    // replay off, never the adoption of the shipped list and its containers.
     let mut wanted = larp_gpu::pipeline::listed_containers_wanted(&pipelines_dir);
     let wanted_total = wanted.len();
     let mut found: Vec<(String, Vec<u8>)> = Vec::new();
@@ -975,6 +1051,18 @@ pub fn prepare_shaders(
     let mut stored = 0usize;
     let mut store_failed = None;
     let mut store = |found: &mut Vec<(String, Vec<u8>)>| {
+        if store_failed.is_some() {
+            found.clear();
+            return;
+        }
+        if found.is_empty() {
+            return;
+        }
+        if let Err(e) = larp_gpu::pipeline::ensure_offline() {
+            store_failed = Some(std::io::Error::other(e.to_string()));
+            found.clear();
+            return;
+        }
         match larp_gpu::pipeline::store_listed_containers(&pipelines_dir, found) {
             Ok(()) => stored += found.len(),
             Err(e) => store_failed = Some(e),
@@ -1002,15 +1090,26 @@ pub fn prepare_shaders(
             "listed       {stored}/{wanted_total} containers of the listed pipelines stored from the game files ({})",
             pipelines_dir.display()
         );
-        if let Some(e) = store_failed {
-            println!("listed       storing them failed: {e}");
-        }
     }
+    if let Some(e) = store_failed {
+        // The next start simply makes those pipelines itself.
+        eprintln!("storing recorded pipeline shader containers failed: {e}");
+    }
+    let replay = if replay_enabled {
+        match larp_gpu::pipeline::OfflineReplay::open(replay_progress) {
+            Ok(replay) => Some(replay),
+            Err(e) => {
+                eprintln!("recorded pipeline replay is unusable: {e:#}");
+                println!("PIPELINE_UNAVAILABLE invalid-recorded-files");
+                None
+            }
+        }
+    } else { None };
 
     let total = seen.len();
     println!("PROGRESS 0/{total}");
     let _ = std::io::stdout().flush();
-    if total == 0 {
+    if total == 0 && replay.is_none() {
         println!("prepared     0/0 shaders (no shader containers found)");
         return Ok(());
     }
@@ -1020,20 +1119,16 @@ pub fn prepare_shaders(
         jobs,
         logical,
         Some(larp_core::cpu::tuning().offline),
-        pipelines,
+        replay_enabled,
         larp_shader::emit::host_is_amd(),
         larp_gpu::pipeline::compile_slots,
     );
     let done = AtomicUsize::new(0);
     let ok_count = AtomicUsize::new(0);
-    let pipe_count = AtomicUsize::new(0);
     let skip_count = AtomicUsize::new(0);
     let progress_lock = Mutex::new(());
 
-    // For finding a program the driver's compiler crashes on: `LARP_PIPELINE_TRACE=<file>`
-    // notes each program as its pipeline is begun and made, `LARP_PREPARE_ONLY=<hash>,...`
-    // takes only those programs.
-    let trace = std::env::var_os("LARP_PIPELINE_TRACE").and_then(|path| std::fs::File::create(path).ok());
+    // Shader-only diagnostics may restrict translation to selected containers.
     let only: Vec<String> = std::env::var("LARP_PREPARE_ONLY")
         .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
         .unwrap_or_default();
@@ -1041,15 +1136,13 @@ pub fn prepare_shaders(
         let h = blake3::hash(bytes);
         format!("{:016x}", u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes")))
     };
-    let note = |line: String| {
-        if let Some(mut file) = trace.as_ref() {
-            let _ = file.write_all(line.as_bytes());
-        }
-    };
     let prepare = |batch: &[Vec<u8>]| {
         let next = AtomicUsize::new(0);
-        pool(threads.min(batch.len()), device.as_ref(), |device| {
+        pool(threads.min(batch.len()), replay.as_ref(), |replay| {
             while let Some(bytes) = batch.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if let Some(replay) = replay {
+                    replay.run_one();
+                }
                 let hash = name(bytes);
                 if !only.is_empty() && !only.contains(&hash) {
                     done.fetch_add(1, Ordering::Relaxed);
@@ -1059,28 +1152,17 @@ pub fn prepare_shaders(
                 if let Some(dir) = std::env::var_os("LARP_PREPARE_SAVE") {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash}.bin")), bytes);
                 }
-                match larp_hle::modules::d3d12x::warm_container(bytes) {
+                let warmed = match replay.and_then(|r| r.warm_container(bytes)) {
+                    Some(true) => Ok(None),
+                    Some(false) => Err("recorded shader translation failed".to_owned()),
+                    None => larp_hle::modules::d3d12x::warm_container(bytes).map(Some),
+                };
+                match warmed {
                     Ok(shader) => {
                         ok_count.fetch_add(1, Ordering::Relaxed);
-                        if let Some(dir) = std::env::var_os("LARP_PREPARE_SAVE") {
+                        if let Some(shader) = shader
+                            && let Some(dir) = std::env::var_os("LARP_PREPARE_SAVE") {
                             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash}.dxil")), &shader.dxil);
-                        }
-                        // A run leaves out the program AMD's compiler crashes on; so does this.
-                        if let Some((h, stub_ps)) = device
-                            && !larp_gpu::pipeline::left_out_on_amd(&hash)
-                        {
-                            note(format!("begin {hash} {:?}\n", shader.stage));
-                            let made = match shader.stage {
-                                HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-                                HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-                                HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-                                _ => host::stub_vs(&shader)
-                                    .and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
-                            };
-                            note(format!("end {hash} {}\n", if made.is_ok() { "ok" } else { "refused" }));
-                            if made.is_ok() {
-                                pipe_count.fetch_add(1, Ordering::Relaxed);
-                            }
                         }
                     }
                     Err(_) => {
@@ -1099,14 +1181,31 @@ pub fn prepare_shaders(
 
     // Second pass: the containers counted, each once, a batch at a time.
     let mut batcher = Batcher::new(PREPARE_BATCH);
+    let mut offline_error = None;
     each_container(&paths, |bytes| {
+        if offline_error.is_some() {
+            return;
+        }
         if seen.remove(&blake3::hash(&bytes))
             && let Some(batch) = batcher.push(bytes.into_owned())
         {
+            if replay_enabled && let Err(e) = larp_gpu::pipeline::ensure_offline() {
+                offline_error = Some(e);
+                return;
+            }
             prepare(&batch);
         }
     });
+    if let Some(e) = offline_error {
+        return Err(e);
+    }
+    if replay_enabled { larp_gpu::pipeline::ensure_offline()?; }
     prepare(&batcher.rest());
+    if let Some(replay) = &replay {
+        pool(threads, Some(replay), |replay| {
+            while replay.expect("replay queue").run_one() {}
+        });
+    }
     // A file that changed or went between the passes leaves fewer done.
     let d = done.load(Ordering::Relaxed);
     if d != total && !d.is_multiple_of(64) {
@@ -1115,11 +1214,24 @@ pub fn prepare_shaders(
     }
 
     larp_hle::modules::d3d12x::flush_shader_cache();
+    if replay_enabled { larp_gpu::pipeline::ensure_offline()?; }
+    if let Some(replay) = &replay {
+        let report = replay.finish()?;
+        if report.amd_skipped > 0 {
+            println!("PIPELINE_SKIPPED amd-excluded {}", report.amd_skipped);
+        }
+        if let Some(reason) = report.unavailable() {
+            println!("PIPELINE_UNAVAILABLE {reason}");
+        } else {
+            println!("PIPELINE_COMPLETE {0}/{0}", report.attempted);
+        }
+        println!("replayed     {} reusable pipeline results, {} AMD exclusions, {} process-specific sampler skips, {} missing containers ({} attempts)",
+            report.reusable, report.amd_skipped, report.sampler_skipped, report.missing_containers, report.attempted);
+    }
     let (hits, misses) = larp_hle::modules::d3d12x::shader_cache_stats();
     println!(
-        "prepared     {}/{total} shaders ({hits} cached, {misses} newly translated, {} pipelines, {} skipped)",
+        "prepared     {}/{total} shaders ({hits} cached, {misses} newly translated, {} skipped)",
         ok_count.load(Ordering::Relaxed),
-        pipe_count.load(Ordering::Relaxed),
         skip_count.load(Ordering::Relaxed),
     );
     Ok(())
@@ -1128,6 +1240,26 @@ pub fn prepare_shaders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_shader_preparation_initializes_settings_without_creating_user_files() {
+        let root = PathBuf::from("target").join(format!("prepare-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = larp_core::Config {
+            game_dir: Some(root.clone()), data_dir: root.join("data"), cache_dir: root.join("cache"),
+        };
+        assert!(!prepare_settings(&cfg, &[]).unwrap(), "standalone shader inputs need no title");
+        std::fs::write(root.join("MicrosoftGame.config"), "<Game><TitleId>1234ABCD</TitleId></Game>").unwrap();
+        assert!(!prepare_settings(&cfg, &[]).unwrap(), "fresh settings permit default/env shader warming");
+        assert!(!cfg.data_dir.exists(), "offline initialization must not create default settings");
+        let settings = cfg.data_dir.join("1234ABCD").join("settings.ini");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "vignette = corrupted").unwrap();
+        assert!(!prepare_settings(&cfg, &[]).unwrap(), "corruption falls back to defaults and disables replay");
+        std::fs::write(&settings, "vignette = off").unwrap();
+        assert!(prepare_settings(&cfg, &[]).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// Stands in for the host device: counts how many are made.
     struct Device(u32);

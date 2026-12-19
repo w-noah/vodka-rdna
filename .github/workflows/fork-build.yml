@@ -25,7 +25,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 神经渲染（native/nr）：上游把它做成独立产物 vodka-nr-win64.zip，不编就没有 NR。
+  # 只编 dll 与 dlssnr-amd，不含任何 NVIDIA 文件与模型。
+  nr:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: 交叉编译工具
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64 g++ cmake ninja-build python3 p7zip-full osslsigncode
+      - name: 编译 native/nr
+        run: NR_JOBS=$(nproc) bash native/nr/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-nr
+          path: native/nr/out/nr
+          if-no-files-found: error
+
   windows-x64:
+    needs: nr
     runs-on: windows-latest
     timeout-minutes: 120
     permissions:
@@ -55,12 +75,17 @@ jobs:
           workspaces: '. -> target'
 
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: vodka-nr
+          path: nr
+
       - name: 编译并打包
         # 必须用 Windows PowerShell 5.1：脚本里 Invoke-Build 还原环境变量时调
         # [Environment]::SetEnvironmentVariable(name, $null)，5.1 会删掉这个变量，
         # pwsh 7 却会写成空字符串，cargo 解析 CARGO_PROFILE_RELEASE_CODEGEN_UNITS= 直接报错。
         shell: powershell
-        run: ./scripts/build-release.ps1 -SkipInstaller
+        run: ./scripts/build-release.ps1 -SkipInstaller -NrDir nr
 
       - name: 列出产物
         shell: pwsh
@@ -87,6 +112,7 @@ jobs:
           $tag = "${{ inputs.tag || github.ref_name }}"
           $zip = (Get-Item dist\vodka-rdna-win64.zip).FullName
           $sums = (Get-Item dist\SHA256SUMS.txt).FullName
+          $nrzip = (Get-Item dist\vodka-nr-win64.zip).FullName
           $notes = @"
           DualSense PS5 Parity 1.3 全量移植版（vodka-rdna fork）。
 
@@ -97,7 +123,9 @@ jobs:
           - SDL 独占手柄并行输出报告（SDL_SendGamepadEffect）
           - 触摸板：地图上单指平移、双指捏合缩放（吃 SDL 手柄事件，阈值用 larpcity 原值）
 
+          神经渲染：另下 vodka-nr-win64.zip，解到 vodka.exe 旁；模型用 dlssnr_extract_model.exe 自行从本机 nvngx DLL 提取，包内不含 NVIDIA 文件。
+
           启动器更新源：本仓库 Releases，资产 vodka-rdna-win64.zip。
           "@
           gh release delete $tag --yes --cleanup-tag=false 2>$null
-          gh release create $tag $zip $sums --title "vodka-rdna + DualSense PS5 Parity $tag" --notes $notes --latest
+          gh release create $tag $zip $nrzip $sums --title "vodka-rdna + DualSense PS5 Parity $tag" --notes $notes --latest

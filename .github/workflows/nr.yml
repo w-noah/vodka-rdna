@@ -1,0 +1,44 @@
+name: vodka_nr
+# Builds native/nr: vodka_nr.dll (neural rendering on AMD cards, over DLSSNR-AMD), its bench and the network's machine
+# code. The artifact holds no model and no file of NVIDIA's.
+on:
+  push:
+    paths:
+      - native/nr/**
+      - .github/workflows/nr.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shader:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: The compiled shader is its source's
+        shell: pwsh
+        run: ./native/nr/check_shader.ps1
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64 g++ cmake ninja-build python3 p7zip-full osslsigncode
+      # From nothing every time (some 7 minutes), with no cache: what ships is made from the pinned sources in this run.
+      - name: Build
+        run: NR_JOBS=$(nproc) bash native/nr/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-nr
+          path: native/nr/out/nr
+          retention-days: 7
+          if-no-files-found: error

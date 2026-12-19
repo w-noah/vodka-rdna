@@ -37,7 +37,9 @@
 //! are generated on a list of ours and the first is shown at once; the others
 //! and the title's own picture, kept in a texture of ours, are shown at
 //! even steps of the title's frame time by a thread of ours ([`pacer`]).
-//! The title's present call never waits for any of it.
+//! With LARP_FG_PACING=adaptive and manual FSR 2x, both back-buffer copies
+//! are queued immediately. The next present may wait for the pending flip
+//! before reusing its buffer. See fgpacing for deadline estimation.
 //!
 //! Where the title presents more planes than its picture (`crate::planes`:
 //! its interface, of another size), frames are generated from the picture
@@ -75,7 +77,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -271,19 +273,47 @@ pub fn ask_generator(which: Option<u32>) {
     );
 }
 
-/// The default generator: XeSS (3) where Streamline's files are not there
-/// (no DLSS frame generation) and Intel's are, since FSR's draws out the
-/// shadow and lower edge of a driven vehicle where XeSS's does not; else 0,
-/// DLSS where it can generate, else FSR.
+/// The default generator: XeSS (3) where Intel's files are there and DLSS
+/// frame generation cannot run (Streamline's files are not there, or the
+/// card is not NVIDIA's), since FSR's draws out the shadow and lower edge of
+/// a driven vehicle where XeSS's does not; else 0, DLSS where it can
+/// generate, else FSR.
 fn auto_generator() -> u32 {
     static PICKED: OnceLock<u32> = OnceLock::new();
     *PICKED.get_or_init(|| {
-        let picked = if !crate::streamline::files_present() && crate::xefg::files_present() { 3 } else { 0 };
+        let streamline = crate::streamline::files_present();
+        // Read before the host device is made (the settings are read first): the adapter
+        // `D3D12CreateDevice` takes by default, the first.
+        let nvidia = streamline && first_adapter_is_nvidia();
+        let picked = auto_generator_of(crate::xefg::files_present(), streamline, nvidia);
         if picked == 3 {
-            tracing::info!("frame generation: the default generator is Intel XeSS (its files are there, Streamline's are not)");
+            tracing::info!(
+                streamline,
+                nvidia,
+                "frame generation: the default generator is Intel XeSS (its files are there, DLSS frame generation cannot run)"
+            );
         }
         picked
     })
+}
+
+/// [`auto_generator`]'s pick from what is there: XeSS's files, Streamline's,
+/// and whether the card is NVIDIA's.
+fn auto_generator_of(xess_files: bool, streamline_files: bool, nvidia: bool) -> u32 {
+    if xess_files && !(streamline_files && nvidia) { 3 } else { 0 }
+}
+
+/// Whether the first adapter (the one `D3D12CreateDevice` takes with none
+/// named) is an NVIDIA card.
+fn first_adapter_is_nvidia() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    // SAFETY: DXGI calls on interfaces we own.
+    unsafe {
+        CreateDXGIFactory1::<IDXGIFactory1>()
+            .and_then(|factory| factory.EnumAdapters1(0))
+            .and_then(|adapter| adapter.GetDesc1())
+            .is_ok_and(|desc| desc.VendorId == 0x10de)
+    }
 }
 
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
@@ -1108,6 +1138,8 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
+    flip_queue: Option<Arc<crate::host::FlipQueue>>,
+    adaptive: crate::fgpacing::Clock,
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
@@ -1159,11 +1191,58 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
+// Keep a failed spawn observable across FG toggles. A pending adaptive pair
+// must never be published without a consumer.
+static PACER: OnceLock<std::io::Result<std::thread::JoinHandle<()>>> = OnceLock::new();
+
+fn pacer_available(worker: &std::io::Result<std::thread::JoinHandle<()>>) -> bool {
+    worker.as_ref().is_ok_and(|thread| !thread.is_finished())
+}
+
+#[test]
+fn failed_or_stopped_pacer_cannot_accept_pairs() {
+    let failed = Err(std::io::Error::other("no thread"));
+    assert!(!pacer_available(&failed));
+    let (release, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new().spawn(move || {
+        let _ = wait.recv();
+    });
+    assert!(pacer_available(&worker));
+    release.send(()).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while pacer_available(&worker) && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    assert!(!pacer_available(&worker));
+    worker.unwrap().join().unwrap();
+}
+
+// A positive DXGI status must not trigger a second Present on the host path.
+fn adaptive_flip_failed(has_flip_queue: bool, result: windows::core::HRESULT) -> bool {
+    has_flip_queue && result.is_err()
+}
+
+#[test]
+fn adaptive_flip_only_fails_on_error_status() {
+    use windows::Win32::Foundation::{DXGI_STATUS_MODE_CHANGED, DXGI_STATUS_OCCLUDED, S_OK};
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+
+    for status in [S_OK, DXGI_STATUS_MODE_CHANGED, DXGI_STATUS_OCCLUDED] {
+        assert!(!adaptive_flip_failed(true, status));
+    }
+    for error in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
+        assert!(adaptive_flip_failed(true, error));
+        assert!(!adaptive_flip_failed(false, error));
+    }
+}
+
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(Presenting {
+            flip_queue: None,
+            adaptive: crate::fgpacing::Clock::default(),
             swap_chain: swap_chain.clone(),
             window,
             fence,
@@ -1197,15 +1276,24 @@ impl Presenting {
 
     /// The cadence is learned again from the title's next presents.
     fn reset_cadence(&mut self) {
+        self.adaptive = crate::fgpacing::Clock::default();
         self.cadence = crate::fgcadence::Cadence::default();
         self.last = None;
         self.interval = Duration::from_micros(33_333);
         self.step = self.interval;
     }
 
+    fn completed(&self) -> u64 {
+        // SAFETY: our fence. A removed device has no completed buffer to reuse.
+        let value = unsafe { self.fence.GetCompletedValue() };
+        if self.flip_queue.is_some() && value == u64::MAX {
+            crate::host::fail(format_args!("device removed on the presentation queue"));
+        }
+        value
+    }
+
     fn reap(&mut self) -> u64 {
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        let finished = self.completed();
         self.retiring.retain(|(value, _)| *value > finished);
         finished
     }
@@ -1214,7 +1302,7 @@ impl Presenting {
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
-    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+    fn run(&mut self, host: &Host, back_buffer: bool, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
         let finished = self.reap();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
@@ -1257,7 +1345,8 @@ impl Presenting {
         }
         // The queue may have accepted the list before signaling failed.
         // Its resources cannot be reclaimed without a completion fence.
-        if let Err(error) = host.run_own(&own.list, &self.fence, self.sent + 1) {
+        let queue = if back_buffer { self.flip_queue.as_deref() } else { None };
+        if let Err(error) = host.run_own(&own.list, &self.fence, self.sent + 1, queue) {
             crate::host::fail(format_args!("frame generation: a submitted list could not be tracked ({error})"));
         }
         self.sent += 1;
@@ -1273,8 +1362,18 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown, proxy_ui: Option<crate::fsrfg::PresentUi>) -> bool {
+        if !self.prepare_back(host, shown, proxy_ui.as_ref()) {
+            return false;
+        }
+        if proxy_ui.is_some() {
+            crate::fsrfg::set_interface(proxy_ui);
+        }
+        self.flip(shown)
+    }
+
+    fn prepare_back(&mut self, host: &Host, shown: Shown, proxy_ui: Option<&crate::fsrfg::PresentUi>) -> bool {
+        let amd_ui = proxy_ui.is_some();
         let Some(pictures) = self.pictures.clone() else { return false };
-        crate::antilag::frame_type(matches!(shown, Shown::Generated(_)));
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1292,12 +1391,10 @@ impl Presenting {
         let desc = unsafe { back.GetDesc() };
         let size = [u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height];
         let picture = [pictures.made_for.0, pictures.made_for.1];
-        let amd_ui = proxy_ui.is_some();
         // Copied where it has the buffer's size, drawn in the part of the
         // picture's shape where not (the rest cleared: bars).
         let whole = picture == size;
         let viewport = proxy_ui
-            .as_ref()
             .map(|ui| ui.viewport)
             .unwrap_or_else(|| if whole { None } else { crate::planes::fit_viewport(size, picture) });
         if !whole {
@@ -1313,7 +1410,7 @@ impl Presenting {
         }
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, |list| {
+        let ran = self.run(host, true, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1359,34 +1456,60 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            if amd_ui {
-                crate::fsrfg::set_interface(proxy_ui);
-            }
-            self.present();
-            if !(shown == Shown::Generated(0) && self.pace_anchor.is_some()) {
-                // The first generated picture is counted when the card has
-                // made it (`ShownMeter::anchored`), where the pacer waits.
-                self.meter.shown(shown, 0, Instant::now());
-            }
-        }
         ran
     }
 
-    fn present(&self) {
+    fn flip(&mut self, shown: Shown) -> bool {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // At interval 0, tearing allowed where the system can: a present that
-        // waits a vblank here holds the presenting lock and the title's next
-        // frame behind it. Our pacer times the pictures instead.
+        // A prepared original may wait on the pacing thread or be cancelled.
+        // Mark only an image that is about to be presented, on this thread.
+        crate::antilag::frame_type(matches!(shown, Shown::Generated(_)));
         // Adapted from Project ReVIve (vx-gpu/src/dlssfg.rs `present`), GPL-3.0.
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        // Both FSR pacers space pictures by frame time, not display refresh.
+        // Only explicit VSync should wait for vblank under the presenting lock.
+        let (sync_interval, flags) = crate::host::present_params();
+        // SAFETY: our swap chain, ordered after the current buffer's copy.
+        let result = unsafe { self.swap_chain.Present(sync_interval, flags) };
+        crate::host::presented(result);
+        if adaptive_flip_failed(self.flip_queue.is_some(), result) {
+            if let Some(host) = crate::host::host() {
+                // SAFETY: a query on the live host device.
+                if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+                    crate::host::fail(format_args!("device removed at Present ({result:?})"));
+                }
+            }
+            self.adaptive = crate::fgpacing::Clock::default();
+            return false;
+        }
         PRESENTED.fetch_add(1, Relaxed);
+        if !(shown == Shown::Generated(0) && self.pace_anchor.is_some()) {
+            self.meter.shown(shown, 0, Instant::now());
+        }
+        true
+    }
+
+    fn finish_adaptive(&mut self) {
+        self.adaptive.finish();
+        // Catch-up on the title thread can bypass the pacer poll.
+        // SAFETY: PRESENTING owns the live fence.
+        if unsafe { self.fence.GetCompletedValue() } == u64::MAX {
+            self.adaptive = crate::fgpacing::Clock::default();
+            WAITING.notify_all();
+            crate::host::fail(format_args!("device removed during frame pacing"));
+        } else if !self.flip(Shown::Kept) {
+            FAILED[Generator::Fsr.index()].fetch_add(1, Relaxed);
+            self.anew = true;
+            self.earlier = None;
+        }
+        WAITING.notify_all();
     }
 
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        if self.adaptive.pending() {
+            self.finish_adaptive();
+        }
         self.pace_anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
@@ -1404,12 +1527,15 @@ impl Presenting {
 
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
-    fn wait(&self) {
+    fn wait(&self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        while self.completed() < self.sent {
+            if Instant::now() >= until {
+                return false;
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
+        true
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -1613,11 +1739,17 @@ fn switch(
                 give_up(generator, format_args!("no fence"));
                 return 0;
             };
-            *presenting = Some(made);
-            static PACER: Once = Once::new();
-            PACER.call_once(|| {
-                let _ = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer);
+            let worker = PACER.get_or_init(|| {
+                std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer)
             });
+            if !crate::fsrfg::proxy() && !pacer_available(worker) {
+                match worker {
+                    Err(error) => give_up(generator, format_args!("cannot start frame pacer: {error}")),
+                    Ok(_) => give_up(generator, format_args!("frame pacer has stopped")),
+                }
+                return 0;
+            }
+            *presenting = Some(made);
         }
     }
     GENERATED_EACH.store(wanted, Relaxed);
@@ -1646,6 +1778,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    flip_queue: Option<&Arc<crate::host::FlipQueue>>,
 ) -> bool {
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
@@ -1677,6 +1810,32 @@ pub(crate) fn present(
         return false;
     }
     let _zone = larp_tracy::zone!("frame generation: present");
+    // Do not wait on a worker that has exited. Switching off drains a
+    // pending original on the title thread while holding PRESENTING.
+    if presenting.as_ref().is_some_and(|p| p.flip_queue.is_some())
+        && !PACER.get().is_some_and(pacer_available)
+    {
+        give_up(Generator::Fsr, format_args!("frame pacer has stopped"));
+        switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
+        return false;
+    }
+    // Bound the condition wait for a prepared original. The driver
+    // and lock acquisition are outside this bound.
+    if presenting.as_ref().is_some_and(|p| p.adaptive.pending()) {
+        let (guard, timeout) = WAITING.wait_timeout_while(
+            presenting, Duration::from_millis(220),
+            |state| state.as_ref().is_some_and(|p| p.adaptive.pending()),
+        ).unwrap_or_else(|e| e.into_inner());
+        presenting = guard;
+        if timeout.timed_out() {
+            tracing::warn!("FSR pacing: overdue pair, draining on the title thread");
+            if !PACER.get().is_some_and(pacer_available) {
+                give_up(Generator::Fsr, format_args!("frame pacer has stopped"));
+                switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
+                return false;
+            }
+        }
+    }
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
         return false;
@@ -1705,6 +1864,7 @@ pub(crate) fn present(
         p.reset_cadence();
         tracing::info!("frame generation: another swap chain; the feature is made again and history reset");
     }
+    p.flip_queue = flip_queue.cloned();
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
     // Even a present with no captured inputs must free finished slots.
@@ -1802,6 +1962,9 @@ pub(crate) fn present(
             }
         }
         if fast {
+            // The previous pair has been drained. Don't feed the whole
+            // driving pause into the GPU-period estimator on resumption.
+            p.adaptive = crate::fgpacing::Clock::default();
             return aside(p, &FAST);
         }
     }
@@ -1879,7 +2042,7 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = crate::fgcadence::clamp_step(p.step).as_secs_f32() * 1000.0;
-    let ran = p.run(host, |list| {
+    let ran = p.run(host, false, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -2029,8 +2192,8 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept, None);
-        return true;
+        let shown = p.show(host, Shown::Kept, None);
+        return shown || p.flip_queue.is_none();
     }
     p.failures = 0;
     p.anew = false;
@@ -2054,6 +2217,38 @@ pub(crate) fn present(
         p.proxy_rect = Some(rect);
         return true;
     }
+    let log_ui = || {
+        if size == [3840, 2160] && separate_4k_ui() {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Relaxed) {
+                tracing::info!(planes = over.len(), "FSR 4K: submitted generated scene with UI composited after interpolation");
+            }
+        }
+    };
+    // Submit both copies before the game starts its next heavy frame.
+    // Both copies are on DXGI's queue. Only the second flip is delayed,
+    // independently of further rendering on the graphics queue.
+    if p.flip_queue.is_some() && each == 1 && generator == Generator::Fsr {
+        if !PACER.get().is_some_and(pacer_available) {
+            give_up(Generator::Fsr, format_args!("frame pacer has stopped"));
+            return aside(p, failed);
+        }
+        if !p.show(host, Shown::Generated(0), None) {
+            return aside(p, failed);
+        }
+        log_ui();
+        let generated = p.sent;
+        if !p.prepare_back(host, Shown::Kept, None) {
+            return aside(p, failed);
+        }
+        if !steady || reset {
+            p.adaptive = crate::fgpacing::Clock::default();
+        }
+        p.adaptive.start(generated, Instant::now(), p.interval);
+        drop(presenting);
+        WAITING.notify_all();
+        return true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let before = p.sent;
@@ -2064,11 +2259,8 @@ pub(crate) fn present(
     if p.sent == before {
         p.pace_anchor = None;
     }
-    if p.sent > before && size == [3840, 2160] && separate_4k_ui() {
-        static LOGGED: AtomicBool = AtomicBool::new(false);
-        if !LOGGED.swap(true, Relaxed) {
-            tracing::info!(planes = over.len(), "FSR 4K: submitted generated scene with UI composited after interpolation");
-        }
+    if p.sent > before {
+        log_ui();
     }
     let step = p.interval / (each + 1);
     for k in 1..each {
@@ -2269,7 +2461,7 @@ fn streamline_frame(
     let stretch = size != window;
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
-    let ran = p.run(host, |list| {
+    let ran = p.run(host, false, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
         // layout holds a copy's read or bracketed to where one does; our
         // picture and input copies in their states of rest, left in them.
@@ -2479,9 +2671,9 @@ fn streamline_frame(
     false
 }
 
-/// The swap chain's buffers are about to be made again: nothing of ours
-/// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// Cancel pending pictures. Defer resizing if the presentation queue
+/// may still be writing to a back buffer after the bounded wait.
+pub(crate) fn before_resize() -> bool {
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
@@ -2492,14 +2684,14 @@ pub(crate) fn before_resize() {
         }
     }
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(p) = presenting.as_mut() else { return true };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.pace_anchor = None;
     p.anew = true;
     p.earlier = None;
     p.reset_cadence();
-    p.wait();
+    p.wait() || p.flip_queue.is_none()
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -2745,6 +2937,22 @@ fn pacer() {
     let mut presenting = held(&PRESENTING);
     loop {
         if let Some(p) = presenting.as_mut()
+            && p.adaptive.pending()
+        {
+            // SAFETY: both copies and the fence are held by PRESENTING.
+            let completed = unsafe { p.fence.GetCompletedValue() };
+            let Some(delay) = p.adaptive.wait(completed, Instant::now()) else {
+                WAITING.notify_all();
+                crate::host::fail(format_args!("device removed during frame pacing"));
+            };
+            if delay.is_zero() {
+                p.finish_adaptive();
+            } else {
+                presenting = WAITING.wait_timeout(presenting, delay).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            continue;
+        }
+        if let Some(p) = presenting.as_mut()
             && let Some((value, start)) = p.pace_anchor
         {
             // SAFETY: p owns the live D3D12 fence while PRESENTING is held.
@@ -2840,7 +3048,15 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, CopySlot, camera_cut, copy_slot};
+    use super::{Arc, COPY_SLOTS, CopySlot, auto_generator_of, camera_cut, copy_slot};
+
+    #[test]
+    fn auto_generator_is_xess_unless_dlss_frame_generation_can_run() {
+        assert_eq!(auto_generator_of(true, false, false), 3, "no Streamline");
+        assert_eq!(auto_generator_of(true, true, false), 3, "Streamline's files on an AMD card");
+        assert_eq!(auto_generator_of(true, true, true), 0, "NVIDIA with Streamline: DLSS");
+        assert_eq!(auto_generator_of(false, false, false), 0, "no XeSS files: FSR");
+    }
 
     #[test]
     fn a_camera_jump_is_a_cut_and_a_step_is_not() {

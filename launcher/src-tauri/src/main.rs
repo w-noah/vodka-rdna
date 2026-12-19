@@ -509,12 +509,6 @@ fn main() {
             };
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
-            let cache_dir = Config::load(&base)
-                .ok()
-                .map(|cfg| cfg.paths.cache_dir)
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or_else(|| base.join("cache"));
-            process::check_version_change(&base, &cache_dir, updater::CURRENT_VERSION);
             app.manage(Launcher {
                 base,
                 operations: Arc::default(),

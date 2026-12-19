@@ -546,6 +546,12 @@ pub struct ShaderPackAudit {
     pub foreign_dxil: usize,
     pub has_victory_marker: bool,
     pub is_source_tree: bool,
+    /// Expected files (shader-pack-manifest.json's, else scripts/shader-pack.sha256's) not in the folder.
+    pub missing_files: Vec<String>,
+    /// How many files that expected list has.
+    pub expected_files: usize,
+    /// The expected list came from the synced pack's manifest, not the built-in list.
+    pub expected_from_manifest: bool,
 }
 
 /// Resolves the active `shader-replace` directory the same way `process.rs` does.
@@ -582,11 +588,13 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         .parent()
         .and_then(crate::runtimes::read_shader_manifest)
         .map(|m| m.files.keys().map(|name| name.to_ascii_lowercase()).collect());
+    let mut present = std::collections::HashSet::new();
     for path in files {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let lower = name.to_ascii_lowercase();
+        present.insert(lower.clone());
         let known = match &manifest_known {
             Some(set) => set.contains(&lower),
             None => SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok(),
@@ -604,6 +612,16 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         }
     }
     audit.foreign_files.sort();
+    // An incomplete pack (an interrupted copy or extract, files removed by an
+    // antivirus) loads what is there and leaves the rest of the RT passes
+    // without their replacements: broken reflections and mirrors (#158, #170).
+    audit.missing_files = match &manifest_known {
+        Some(set) => set.iter().filter(|n| !present.contains(*n)).cloned().collect(),
+        None => SHIPPED_SHADERS.iter().filter(|n| !present.contains(**n)).map(|n| (*n).to_owned()).collect(),
+    };
+    audit.missing_files.sort();
+    audit.expected_files = manifest_known.as_ref().map_or(SHIPPED_SHADERS.len(), |set| set.len());
+    audit.expected_from_manifest = manifest_known.is_some();
     audit
 }
 
@@ -647,6 +665,25 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             title,
             Status::Bad,
             "The shader-replace folder has no VODKA shader files. Install VODKA's replacement shaders on the Runtimes page.",
+        );
+    }
+    if !audit.missing_files.is_empty() && !audit.is_source_tree {
+        let missing = &audit.missing_files;
+        let dxil = missing.iter().filter(|n| n.ends_with(".dxil")).count();
+        let shown = missing.iter().take(3).map(String::as_str).collect::<Vec<_>>().join(", ");
+        let more = if missing.len() > 3 { ", …" } else { "" };
+        // Without the synced pack's manifest the built-in list may name another
+        // pack version's files, so only warn then.
+        let status = if audit.expected_from_manifest { Status::Bad } else { Status::Warn };
+        return Check::new(
+            "shaders",
+            title,
+            status,
+            format!(
+                "Incomplete: {} of {} VODKA shader files are missing ({dxil} .dxil; {shown}{more}). Ray-traced reflections and mirrors break without them. Reinstall VODKA's replacement shaders on the Runtimes page.",
+                missing.len(),
+                audit.expected_files
+            ),
         );
     }
     Check::new(
@@ -1432,7 +1469,9 @@ mod tests {
         let dir = temp.path().join("shader-replace");
         fs::create_dir_all(&dir).unwrap();
         let shipped = SHIPPED_SHADERS[0];
-        fs::write(dir.join(shipped), b"vodka").unwrap();
+        for name in SHIPPED_SHADERS {
+            fs::write(dir.join(name), b"vodka").unwrap();
+        }
 
         let mut cfg = Config::default();
         cfg.paths.shader_replace = dir.clone();
@@ -1455,6 +1494,71 @@ mod tests {
 
         let after = check_shader_replace(&cfg, temp.path());
         assert_eq!(after.status, Status::Ok);
+    }
+
+    #[test]
+    fn shader_replace_audit_flags_an_incomplete_pack() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir_all(&dir).unwrap();
+        let gone = SHIPPED_SHADERS.iter().copied().find(|n| n.ends_with(".dxil")).unwrap();
+        for name in SHIPPED_SHADERS.iter().filter(|n| **n != gone) {
+            fs::write(dir.join(name), b"vodka").unwrap();
+        }
+        let mut cfg = Config::default();
+        cfg.paths.shader_replace = dir.clone();
+
+        let audit = audit_shader_replace(&dir);
+        assert_eq!(audit.missing_files, vec![gone.to_owned()]);
+        assert_eq!(audit.expected_files, SHIPPED_SHADERS.len());
+        let incomplete = check_shader_replace(&cfg, temp.path());
+        // No manifest beside the folder: the built-in list only warns.
+        assert_eq!(incomplete.status, Status::Warn);
+        assert!(incomplete.detail.contains("Incomplete: 1 of"), "{}", incomplete.detail);
+        assert!(incomplete.detail.contains(gone), "{}", incomplete.detail);
+        assert!(incomplete.fix.is_none());
+
+        fs::write(dir.join(gone.to_ascii_uppercase()), b"vodka").unwrap();
+        assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Ok);
+    }
+
+    #[test]
+    fn shader_replace_audit_uses_the_synced_manifest_for_an_incomplete_pack() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = crate::runtimes::ShaderManifest {
+            tag: "v-test".into(),
+            archive_sha256: "00".into(),
+            files: ["Alpha.dxil", "beta.dxil", "gamma.dxil"]
+                .into_iter()
+                .map(|n| (n.to_owned(), "00".to_owned()))
+                .collect(),
+        };
+        fs::write(
+            temp.path().join(crate::runtimes::SHADER_MANIFEST_NAME),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        // Case differs from the manifest on purpose; gamma.dxil is missing.
+        fs::write(dir.join("ALPHA.DXIL"), b"vodka").unwrap();
+        fs::write(dir.join("beta.dxil"), b"vodka").unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.shader_replace = dir.clone();
+
+        let audit = audit_shader_replace(&dir);
+        assert!(audit.expected_from_manifest);
+        assert!(audit.foreign_files.is_empty(), "{:?}", audit.foreign_files);
+        assert_eq!(audit.missing_files, vec!["gamma.dxil".to_owned()]);
+        assert_eq!(audit.expected_files, 3);
+        let incomplete = check_shader_replace(&cfg, temp.path());
+        // The synced pack's own list is authoritative: an incomplete pack is Bad.
+        assert_eq!(incomplete.status, Status::Bad);
+        assert!(incomplete.detail.contains("Incomplete: 1 of 3"), "{}", incomplete.detail);
+        assert!(incomplete.detail.contains("gamma.dxil"), "{}", incomplete.detail);
+
+        fs::write(dir.join("gamma.dxil"), b"vodka").unwrap();
+        assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Ok);
     }
 
     #[test]

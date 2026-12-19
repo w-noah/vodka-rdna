@@ -90,6 +90,25 @@ pub(crate) fn upload_heap_retain() -> bool {
     env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "bounded upload heap reserve")
 }
 
+/// The card-pressure sweep (`crate::heaps::trim_idle_card_spare`) also lets go
+/// of pooled list scratch chunks and card constant slabs left idle
+/// (`crate::host::trim_idle_list_buffers`; `LARP_TRIM_LIST_BUFFERS`, default
+/// on). Off: they stay pooled until reused, as before.
+#[inline]
+pub(crate) fn trim_list_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_TRIM_LIST_BUFFERS", "idle list buffers trimmed under card pressure")
+}
+
+/// The streamed textures' heaps' growth check (`crate::cardmem::may_grow`)
+/// also counts the copies admitted since the last memory sample
+/// (`LARP_GROW_COUNTS_COPIES`, default on). Off: only the heaps' own growth.
+#[inline]
+pub(crate) fn grow_counts_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_GROW_COUNTS_COPIES", "texture heap growth counts admitted copies")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

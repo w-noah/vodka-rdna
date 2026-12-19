@@ -131,7 +131,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
-pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
+pub use lower::{
+    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd,
+    loop_exit_enabled, loop_tails_enabled, set_host_amd, uniform_first_lane_enabled,
+};
 pub use lower::{
     host_is_rdna2, host_is_rdna4, host_is_wine, set_host_rdna2, set_host_rdna4, set_host_wine,
 };
@@ -236,6 +239,54 @@ fn windows_switch(name: &str) -> bool {
 pub fn join_edges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
+}
+
+/// `LARP_LOOP_FOLD`: which programs have their jump-closed loops tested against the iteration
+/// limit at a way out of their own (`lower`'s `fold_limits`), not at the jump by a second way
+/// out to the program's end. Unset (or `barriers`): mesh and compute programs with an
+/// `s_barrier`. A lane the limit stopped at the jump left the program and never reached the
+/// group barrier after the loop, and the group's other lanes waited there for it until
+/// Windows reset the card (`0x887A0006`). `all`: every program. `0` / `off`: none.
+/// Part of the translation ([`crate::SWITCHES`]). Adapted from MrEikka/jaxe
+/// v2026.12.18.5 (`JAXE_LOOP_FOLD`, `loop_fold_barriers`; GPL-3.0-or-later).
+pub fn loop_fold() -> LoopFold {
+    static ASKED: std::sync::OnceLock<LoopFold> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| read_loop_fold(std::env::var("LARP_LOOP_FOLD").ok().as_deref()))
+}
+
+/// [`loop_fold`]'s choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopFold {
+    Off,
+    Barriers,
+    All,
+}
+
+fn read_loop_fold(value: Option<&str>) -> LoopFold {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "none" | "false" | "no") => LoopFold::Off,
+        Some("all" | "1" | "on" | "true" | "yes") => LoopFold::All,
+        _ => LoopFold::Barriers,
+    }
+}
+
+#[cfg(test)]
+mod loop_fold_tests {
+    use super::{LoopFold, read_loop_fold};
+
+    #[test]
+    fn barriers_unless_asked() {
+        for v in [None, Some(""), Some("barriers"), Some(" Barriers ")] {
+            assert_eq!(read_loop_fold(v), LoopFold::Barriers, "{v:?}");
+        }
+        assert_eq!(read_loop_fold(Some("junk")), LoopFold::Barriers);
+        for v in ["0", "OFF", "none"] {
+            assert_eq!(read_loop_fold(Some(v)), LoopFold::Off, "{v}");
+        }
+        for v in ["all", "1", "On"] {
+            assert_eq!(read_loop_fold(Some(v)), LoopFold::All, "{v}");
+        }
+    }
 }
 
 /// Use the host's float multiply for the legacy multiply family.
@@ -1624,13 +1675,7 @@ fn emit_program(
             .samplers
             .iter()
             .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
+            .map(|(n, &w)| StaticSampler::from_words_for(w, l.cmp_samplers >> n & 1 != 0))
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,

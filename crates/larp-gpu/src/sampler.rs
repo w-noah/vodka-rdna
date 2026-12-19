@@ -11,11 +11,15 @@ fn mip_bias_offset() -> f32 {
     static AUTO: OnceLock<bool> = OnceLock::new();
     // When `LARP_MIP_BIAS` is explicitly set, `crate::mip_bias::adjust` applies
     // it to all samplers (DLSS/FSR/XeSS); return 0.0 here so DLSS never gets
-    // double-biased. When unset, keep DLSS's automatic `log2(ratio) - 1.0`.
+    // double-biased. When unset, DLSS's automatic `log2(ratio) - 1.0` is only
+    // added while the title's secondary bias is left out: that word already
+    // holds the title's own upscaler bias, and the two together sampled about
+    // two levels too sharp (shimmer and moire).
     let auto = *AUTO.get_or_init(|| {
         std::env::var("LARP_MIP_BIAS")
             .ok()
             .is_none_or(|v| v.trim().is_empty())
+            && !secondary_bias_on()
     });
     if !auto {
         return 0.0;
@@ -149,12 +153,68 @@ pub(crate) fn title_bias(words: &[u32; 27]) -> f32 {
 /// two thirds, -2 at half). Left out, every texture is sampled as the
 /// render size would sample it, not the output's. From SousaTrashBin/larp
 /// 6827d49.
+///
+/// A negative second (the upscaler's) is eased toward `0.0` by
+/// [`texture_bias_offset`], never past it, so textures keep the output's
+/// sharpness without fine-pattern moire and shimmer.
 fn level_bias(first: f32, second: f32) -> f32 {
-    /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
-    const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
     let number = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let sum = number(first) + number(second).clamp(SECOND.0, SECOND.1);
+    let second = number(second).clamp(SECOND.0, SECOND.1);
+    let offset = if second < 0.0 { texture_bias_offset(second) } else { 0.0 };
+    level_bias_with_offset(first, second, offset)
+}
+
+/// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
+const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
+
+/// [`level_bias`] with the easing `offset` given.
+fn level_bias_with_offset(first: f32, second: f32, offset: f32) -> f32 {
+    let number = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let second = number(second).clamp(SECOND.0, SECOND.1);
+    let second = if second < 0.0 { (second + offset).min(0.0) } else { second };
+    let sum = number(first) + second;
     sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
+/// `LARP_TEXTURE_BIAS`: how far the upscaler's negative bias is eased toward
+/// 0. Unset or `auto`: [`auto_offset`]. A number from 0 to 2: that much; `0`
+/// (or `off`) keeps the title's bias as it is. From larp-more-better v0.6.3
+/// (`texture_bias`, GPL-3.0-or-later).
+fn texture_bias_offset(second: f32) -> f32 {
+    static FIXED: OnceLock<Option<f32>> = OnceLock::new();
+    let fixed = *FIXED.get_or_init(|| {
+        let fixed = parse_texture_bias(std::env::var("LARP_TEXTURE_BIAS").ok().as_deref());
+        match fixed {
+            Some(v) => tracing::info!("samplers: the upscaler's texture bias is eased by {v} (LARP_TEXTURE_BIAS)"),
+            None => tracing::info!("samplers: the upscaler's texture bias is eased automatically (LARP_TEXTURE_BIAS=auto)"),
+        }
+        fixed
+    });
+    fixed.unwrap_or_else(|| auto_offset(second))
+}
+
+/// `LARP_TEXTURE_BIAS` as read: `None` for auto (unset, empty, `auto` or
+/// unreadable), else the offset within 0 to 2.
+fn parse_texture_bias(text: Option<&str>) -> Option<f32> {
+    let text = text?.trim();
+    if matches!(text.to_ascii_lowercase().as_str(), "off" | "false" | "no") {
+        return Some(0.0);
+    }
+    text.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 2.0))
+}
+
+/// The least the automatic easing gives: Quality's.
+const QUALITY_OFFSET: f32 = 0.58;
+
+/// The automatic easing for the title's upscaler bias `second`. The title
+/// writes `log2(scale) - 1` there, so `-(second + 1)` is how many levels the
+/// render size is under the output's: eased one for one up to one level,
+/// then gently, and never under [`QUALITY_OFFSET`], so native-resolution
+/// anti-aliasing and Ultra Quality sample no sharper than Quality does.
+fn auto_offset(second: f32) -> f32 {
+    let x = (-(second + 1.0)).max(0.0);
+    let v = if x <= 1.0 { x } else { 1.0 + (x - 1.0) * (0.25 / 0.585) };
+    ((v * 100.0).round() / 100.0).max(QUALITY_OFFSET)
 }
 
 /// The console's sampler description (27 words): flags, magnification,
@@ -227,29 +287,77 @@ mod tests {
 
     #[test]
     fn the_secondary_bias_reaches_the_host_sampler() {
+        use super::level_bias_with_offset as with;
+        // With no easing: as the title writes its upscaler's bias.
+        assert_eq!(with(0.0, -2.0, 0.0), -2.0);
+        assert_eq!(with(0.0, -1.585, 0.0), -1.585);
+        assert_eq!(with(0.0, 0.0, 0.0), 0.0);
+        assert_eq!(with(0.5, 0.0, 0.0), 0.5);
+        assert_eq!(with(0.5, -1.5, 0.0), -1.0);
+        // A description with no secondary bias is never eased.
         use super::title_bias;
-        // As the title writes its upscaler's bias: the second word alone.
-        assert_eq!(title_bias(&described(0.0, -2.0)), -2.0);
-        assert_eq!(title_bias(&described(0.0, -1.585)), -1.585);
-        // A description with none has none.
         assert_eq!(title_bias(&described(0.0, 0.0)), 0.0);
-        // The first alone, as before, and the two together.
         assert_eq!(title_bias(&described(0.5, 0.0)), 0.5);
-        assert_eq!(title_bias(&described(0.5, -1.5)), -1.0);
+    }
+
+    #[test]
+    fn the_upscalers_bias_is_eased_toward_zero() {
+        use super::{QUALITY_OFFSET, auto_offset, level_bias_with_offset as with};
+        // Quality (2/3), DLAA (1), Balanced (0.58), Performance (1/2), Ultra Performance (1/3).
+        assert_eq!(auto_offset((2.0f32 / 3.0).log2() - 1.0), QUALITY_OFFSET);
+        assert_eq!(auto_offset(-1.585), 0.59);
+        assert_eq!(auto_offset(-1.0), QUALITY_OFFSET);
+        assert_eq!(auto_offset(-1.79), 0.79);
+        assert_eq!(auto_offset(-2.0), 1.0);
+        assert_eq!(auto_offset(-2.585), 1.25);
+        assert!((with(0.0, -1.585, auto_offset(-1.585)) - -0.995).abs() < 1e-5);
+        assert_eq!(with(0.0, -2.0, auto_offset(-2.0)), -1.0);
+        // Never past 0, and a positive second is left alone.
+        assert_eq!(with(0.0, -0.5, 1.25), 0.0);
+        assert_eq!(with(0.0, 0.5, 1.0), 0.5);
+    }
+
+    #[test]
+    fn native_and_ultra_quality_sample_no_sharper_than_quality() {
+        use super::{auto_offset, level_bias_with_offset as with};
+        // The level sampled relative to the output's own.
+        let on_screen = |scale: f32| {
+            let second = scale.log2() - 1.0;
+            with(0.0, second, auto_offset(second)) - scale.log2()
+        };
+        let quality = on_screen(2.0 / 3.0);
+        assert!((quality - -0.42).abs() < 0.01, "{quality}");
+        for scale in [1.0, 0.77, 0.7] {
+            assert!((on_screen(scale) - quality).abs() < 0.01, "{scale}");
+        }
+        assert!(on_screen(0.5) > quality);
+    }
+
+    #[test]
+    fn the_texture_bias_switch_reads_auto_or_an_offset() {
+        use super::parse_texture_bias as parse;
+        for auto in [None, Some(""), Some("auto"), Some("AUTO"), Some("nonsense")] {
+            assert_eq!(parse(auto), None, "{auto:?}");
+        }
+        assert_eq!(parse(Some("off")), Some(0.0));
+        assert_eq!(parse(Some("0")), Some(0.0));
+        assert_eq!(parse(Some(" 0.75 ")), Some(0.75));
+        assert_eq!(parse(Some("5")), Some(2.0));
+        assert_eq!(parse(Some("-1")), Some(0.0));
     }
 
     #[test]
     fn a_bias_stays_within_what_the_hardware_and_the_host_take() {
-        use super::level_bias;
+        use super::level_bias_with_offset as with;
         // The second stops at its field's ends.
-        assert_eq!(level_bias(0.0, -2.585), -2.0);
-        assert_eq!(level_bias(0.0, 3.0), 1.9375);
+        assert_eq!(with(0.0, -2.585, 0.0), -2.0);
+        assert_eq!(with(0.0, 3.0, 0.0), 1.9375);
         // The sum stops at the host's.
-        assert_eq!(level_bias(-15.0, -2.0), -16.0);
-        assert_eq!(level_bias(15.0, 1.0), 15.99);
+        assert_eq!(with(-15.0, -2.0, 0.0), -16.0);
+        assert_eq!(with(15.0, 1.0, 0.0), 15.99);
         // A word that is no number is none.
-        assert_eq!(level_bias(f32::NAN, -2.0), -2.0);
-        assert_eq!(level_bias(0.5, f32::INFINITY), 0.5);
+        assert_eq!(with(f32::NAN, -2.0, 0.0), -2.0);
+        assert_eq!(with(0.5, f32::INFINITY, 0.0), 0.5);
     }
 }
 

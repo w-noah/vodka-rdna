@@ -320,6 +320,10 @@ struct Running {
     tagged: bool,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// The settings menu's frame generation count when Intel's swap chain was made ([`crate::dlssfg::asked_each`]),
+    /// and whether it has changed since ([`follows_live`]).
+    live_at_start: u32,
+    follows_live: bool,
     meter: Meter,
 }
 
@@ -519,7 +523,18 @@ pub(crate) fn swap_chain(
         multiplier = interpolated.saturating_add(1),
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running {
+        fg,
+        xell,
+        id: 0,
+        flags,
+        enabled: false,
+        tagged: false,
+        slept: None,
+        live_at_start: crate::dlssfg::asked_each(),
+        follows_live: false,
+        meter: Meter::new(),
+    });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
     Some(swap_chain)
@@ -537,7 +552,8 @@ const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1
 
 /// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
 /// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, `size`) and constants.
-/// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses.
+/// Without inputs (no dispatch of the layer's upscaler this frame), or with the menu's frame generation off
+/// ([`follows_live`]), generation pauses.
 ///
 /// Returns the depth and motion vector copies tagged: the caller holds them on the list until it has run. Intel's
 /// swap chain records its reads of them into `list` (valid only now), and the copies' other holders (the layer's
@@ -568,6 +584,12 @@ pub(crate) fn tag(
         set_enabled(api, r, false);
         return None;
     };
+    // The menu's Off (F10) applies at once, as it does for FSR's: generation pauses, and comes back with the next
+    // count asked for (the multiplier stays the one chosen at startup).
+    if !follows_live(r.live_at_start, crate::dlssfg::asked_each(), &mut r.follows_live) {
+        set_enabled(api, r, false);
+        return None;
+    }
     let want = (if input.depth_inverted { INIT_INVERTED_DEPTH } else { 0 })
         | (if input.vectors_jittered { INIT_JITTERED_MV } else { 0 })
         | (if input.vectors_at_output { INIT_HIGH_RES_MV } else { 0 });
@@ -625,6 +647,15 @@ pub(crate) fn tag(
     r.tagged = true;
     set_enabled(api, r, true);
     Some([input.depth, input.vectors])
+}
+
+/// Whether XeSS generates by the settings menu's count `live` (0: off), `start` being the count when Intel's swap
+/// chain was made. Until the count first changes it is not followed: a run given `LARP_XESS_FG` with the menu's
+/// frame generation off still generates; from then on (`follows`), the menu's Off pauses it and any other count
+/// turns it back on.
+fn follows_live(start: u32, live: u32, follows: &mut bool) -> bool {
+    *follows |= live != start;
+    !*follows || live > 0
 }
 
 /// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
@@ -708,7 +739,27 @@ pub(crate) fn files_present() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::files_present_from;
+    use super::{files_present_from, follows_live};
+
+    #[test]
+    fn menu_off_pauses_and_on_resumes() {
+        let mut follows = false;
+        assert!(follows_live(1, 1, &mut follows));
+        assert!(!follows_live(1, 0, &mut follows));
+        assert!(follows_live(1, 2, &mut follows));
+        // Back to the count it started with: still followed.
+        assert!(!follows_live(1, 0, &mut follows));
+        assert!(follows_live(1, 1, &mut follows));
+    }
+
+    #[test]
+    fn variable_only_run_generates_until_the_menu_changes() {
+        // `LARP_XESS_FG=2` with the menu's frame generation off at startup.
+        let mut follows = false;
+        assert!(follows_live(0, 0, &mut follows));
+        assert!(follows_live(0, 1, &mut follows));
+        assert!(!follows_live(0, 0, &mut follows));
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("larp-xefg-{name}-{}", std::process::id()));

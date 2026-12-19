@@ -21,6 +21,9 @@ Packages existing builds. Both must carry a build ID of the current commit, from
 of this script.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes to tracked files (test builds only).
+.PARAMETER NrDir
+The nr folder native/nr/build.sh makes (the artifact of the vodka_nr workflow): packaged as
+vodka-nr-win64.zip, to be extracted beside vodka.exe. Refused with a model or a file of NVIDIA's in it.
 .EXAMPLE
 .\scripts\build-release.ps1 -TargetDir F:\DevCaches\vodka-fat
 #>
@@ -31,6 +34,7 @@ param(
     [switch]$SkipInstaller,
     [switch]$NoZen5,
     [switch]$AllowDirty,
+    [string]$NrDir,
     [switch]$Help
 )
 
@@ -38,6 +42,18 @@ $ErrorActionPreference = 'Stop'
 if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
+}
+
+# Neural rendering's files, checked before anything is built. The models are NVIDIA's: each player
+# makes them from a DLL of their own, and none is ever shipped.
+if ($NrDir) {
+    $NrDir = (Resolve-Path -LiteralPath $NrDir).ProviderPath
+    $models = @(Get-ChildItem -LiteralPath $NrDir -Recurse -File -Force |
+        Where-Object { $_.Name -like 'CC_*.bin' -or $_.Name -like 'nvngx*' })
+    if ($models) { throw "A model or a file of NVIDIA's is in -NrDir: $($models.FullName -join ', ')" }
+    foreach ($name in 'vodka_nr.dll', 'dlssnr_extract_model.exe', 'dlssnr-amd', 'licenses') {
+        if (-not (Test-Path -LiteralPath (Join-Path $NrDir $name))) { throw "-NrDir has no $name." }
+    }
 }
 
 function Find-Dxc {
@@ -238,7 +254,8 @@ foreach ($name in $gameExes.Keys) {
 }
 Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
-# No replacement shaders in this repository or its release: the launcher and play.ps1 download
+# No replacement shader files in the release (twelve are built into the executables,
+# apps/larp/src/guarded.rs): the launcher and play.ps1 download
 # VODKA v0.6.1's own (scripts/shader-pack.sha256 lists them). Only that list is shipped.
 $shaderFiles = @()
 
@@ -246,6 +263,7 @@ $shaderFiles = @()
 $package = 'vodka-rdna-win64'
 $zipName = "$package.zip"
 $setupName = 'VODKA-Setup.exe'
+$nrZipName = 'vodka-nr-win64.zip'
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
@@ -258,6 +276,8 @@ $subfolders = @{
     'scripts' = '^(get-runtimes\.ps1|shader-pack\.sha256)$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS)\.txt$'
     'pipelines-list' = '^(created-pipelines\.bin|quad-pipelines\.txt)$'
+    # The troubleshooting skill for a player's own AI (.claude/skills/vodka-rdna-fix).
+    'vodka-rdna-fix' = '^(SKILL\.md|switches\.md|collect\.ps1|switch\.ps1|HOW-TO-USE(\.zh-CN)?\.md)$'
 }
 $copies = [ordered]@{
     'LICENSE' = 'LICENSE'
@@ -270,6 +290,12 @@ $copies = [ordered]@{
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
+    'vodka-rdna-fix/SKILL.md' = '.claude\skills\vodka-rdna-fix\SKILL.md'
+    'vodka-rdna-fix/collect.ps1' = '.claude\skills\vodka-rdna-fix\collect.ps1'
+    'vodka-rdna-fix/switch.ps1' = '.claude\skills\vodka-rdna-fix\switch.ps1'
+    'vodka-rdna-fix/switches.md' = '.claude\skills\vodka-rdna-fix\switches.md'
+    'vodka-rdna-fix/HOW-TO-USE.md' = '.claude\skills\vodka-rdna-fix\HOW-TO-USE.md'
+    'vodka-rdna-fix/HOW-TO-USE.zh-CN.md' = '.claude\skills\vodka-rdna-fix\HOW-TO-USE.zh-CN.md'
 }
 # The list of the game's pipelines, when the owner put one in pipelines-list/ (not in the
 # repository; see pipelines-list/README.md): hashes and render state only. Its shaders
@@ -319,6 +345,8 @@ try {
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
+    # The switch list from this build's own source, not the copy last committed.
+    & (Join-Path $PSScriptRoot 'switch-list.ps1') -Out (Join-Path $payload 'vodka-rdna-fix\switches.md')
     foreach ($shader in $shaderFiles) {
         Copy-Item -LiteralPath $shader.FullName -Destination (Join-Path $payload 'shader-replace')
     }
@@ -384,6 +412,24 @@ try {
         $sumLines.Add("$setupHash  $setupName")
     }
 
+    $nrZip = $null
+    if ($NrDir) {
+        $nrZip = Join-Path $stage $nrZipName
+        $archive = [IO.Compression.ZipFile]::Open($nrZip, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($file in Get-ChildItem -LiteralPath $NrDir -Recurse -File) {
+                if ($file.Name -eq 'nr_bench.exe') { continue }
+                $entryName = 'nr/' + $file.FullName.Substring($NrDir.TrimEnd('\').Length + 1).Replace('\', '/')
+                [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $archive, $file.FullName, $entryName, [IO.Compression.CompressionLevel]::Optimal)
+            }
+        } finally {
+            $archive.Dispose()
+        }
+        $nrHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $nrZip).Hash.ToLowerInvariant()
+        $sumLines.Add("$nrHash  $nrZipName")
+    }
+
     $sums = Join-Path $stage 'SHA256SUMS.txt'
     Set-Content -LiteralPath $sums -Value $sumLines -Encoding ascii
 
@@ -397,6 +443,9 @@ try {
     Move-Item -LiteralPath $zip -Destination (Join-Path $dist $zipName) -Force
     if ($setup) {
         Move-Item -LiteralPath $setup -Destination (Join-Path $dist $setupName) -Force
+    }
+    if ($nrZip) {
+        Move-Item -LiteralPath $nrZip -Destination (Join-Path $dist $nrZipName) -Force
     }
     Move-Item -LiteralPath $sums -Destination (Join-Path $dist 'SHA256SUMS.txt') -Force
 } finally {

@@ -1201,6 +1201,12 @@ fn write_record(handle: u64, view: View) -> bool {
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     // A view made straight into a persistent table in a rewrite.
     crate::tablefill::will_write(handle, 1);
+    write_words_in_table(handle, i, generation, carried);
+}
+
+/// The caller already took the persistent table's rewrite lock, before
+/// any host slot lock. Keep the stripe guard around the actual store.
+fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     let _writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {
@@ -1221,14 +1227,18 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// misses, or names another view.
 ///
 /// So every write of a record the layer makes is counted in a stripe of
-/// record addresses ([`writing`]): the low bits of the stripe's word count
-/// the writes under way, the bits above ([`STRIPE_DONE`]) the writes done.
-/// A reader reads the stripe's word, the record, and the word again, and
-/// keeps what it read only if no write was under way and none finished
-/// meanwhile; else it reads again. The reader pays two loads and takes no
-/// lock; writers in a stripe count with no lock either, and the stripes
-/// are a line of memory each, so writers of slots apart do not share one
-/// (slots in a row lie in stripes in a row).
+/// record addresses ([`writing`]): the low 16 bits ([`STRIPE_WRITERS`])
+/// count the writes under way, bit 16 ([`STRIPE_PARKED`]) asks the last
+/// writer to wake parked readers, and the bits above ([`STRIPE_DONE`])
+/// count the writes done. A reader reads the stripe's word, the record,
+/// and the word again, and keeps what it read only if no write was under
+/// way and none finished meanwhile; else it retries, parking in
+/// `WaitOnAddress` after 32 spins unless `LARP_DESCRIPTOR_PARK=0` keeps
+/// spin-only waiting. The uncontended reader pays two loads and takes no
+/// lock; writers in a stripe count with no lock either. The 4096 stripes
+/// (512 KiB, one 128-byte cache line each) are indexed by an XOR hash of
+/// the 32-byte slot number so slots at 2 KiB strides or equal offsets in
+/// different heaps do not systematically collide.
 ///
 /// The title's own stores into records are not counted: the pool's push
 /// of a freed slot (`crate::slotfree`) stores one word, the free list's
@@ -1240,15 +1250,21 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+// A 64-slot stride made unrelated descriptors 2 KiB apart contend on
+// the same writer. Mix in the page of slots too, so equal offsets in
+// different heaps do not systematically collide.
+const STRIPES: usize = 4096;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
-/// A stripe's word: the writes under way below this, the writes done in
-/// units of it.
-const STRIPE_DONE: u64 = 1 << 16;
+// Low 16 bits count writers. Bit 16 asks the last writer to wake all
+// parked readers. Higher bits advance on each completed write.
+const STRIPE_PARKED: u64 = 1 << 16;
+const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
+const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    let slot = (handle >> 5) as usize;
+    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1257,7 +1273,12 @@ pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 impl Drop for Writing {
     fn drop(&mut self) {
         // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering;
+        let old = self.0.fetch_add(STRIPE_DONE - 1, Ordering::Release);
+        if old & (STRIPE_PARKED | STRIPE_WRITERS) == (STRIPE_PARKED | 1) {
+            self.0.fetch_and(!STRIPE_PARKED, Ordering::Release);
+            crate::fence::wake_address(self.0.as_ptr().cast());
+        }
     }
 }
 
@@ -1274,6 +1295,43 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// The `LARP_DESCRIPTOR_PARK=0` kill-switch setting for a raw env value:
+/// only `0` (after trimming) disables reader parking and keeps spin-only
+/// waiting; anything else -- including an unset variable -- leaves parking on.
+fn descriptor_park_setting(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0"))
+}
+
+/// Whether contending readers in [`read_record`] park in `WaitOnAddress`
+/// after spinning (default on; `LARP_DESCRIPTOR_PARK=0` restores spin-only
+/// waiting).
+fn descriptor_park_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        descriptor_park_setting(std::env::var("LARP_DESCRIPTOR_PARK").ok().as_deref())
+    })
+}
+
+// Usually the writer finishes in a handful of instructions. If it was
+// descheduled, boosted translation threads spinning on its stripe can
+// keep it off the CPU for an entire scheduling quantum. Register only
+// against the exact state observed. A change before parking makes the
+// address comparison fail. The outer loop validates the record again.
+#[cold]
+fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
+    use std::sync::atomic::Ordering;
+    let expected = observed | STRIPE_PARKED;
+    if expected != observed
+        && stripe.compare_exchange(observed, expected, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    // SAFETY: aligned live u64 values for the duration of the wait.
+    unsafe {
+        crate::fence::wait_on_address(stripe.as_ptr().cast(), std::ptr::from_ref(&expected).cast(), 8, 1);
+    }
+}
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1283,9 +1341,10 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
     let mut again = false;
+    let mut spins = 0;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before & (STRIPE_DONE - 1) == 0 {
+        if before & STRIPE_WRITERS == 0 {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again. On x86-64 TSO
             // loads are already ordered with respect to later loads, so a compiler
@@ -1302,7 +1361,13 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 }
                 return words;
             }
+        } else if spins >= 32 {
+            if descriptor_park_enabled() {
+                wait_for_writer(stripe, before);
+            }
+            spins = 0;
         }
+        spins += 1;
         #[cfg(feature = "diagnostics")]
         {
             again = true;
@@ -1441,6 +1506,7 @@ pub(crate) fn forget(resource: usize) {
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut staged = Vec::new();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1461,8 +1527,15 @@ pub(crate) fn forget(resource: usize) {
         ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
-        stage::forgot(i, generation);
+        if stage::forgot(i, generation) {
+            staged.push((i, generation));
+        }
     }
+    // `take_kept` may hold `e.kept` while locking `VIEWS` in `view_at`, so
+    // entry retirement must happen after dropping `VIEWS`.
+    drop(ended);
+    drop(views);
+    stage::retire_released(&staged);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -1702,7 +1775,7 @@ fn event_record(handle: u64, view: View) {
     crate::tablefill::will_write(handle, 1);
     apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
-        write_words(handle, i, generation, Some(carried));
+        write_words_in_table(handle, i, generation, Some(carried));
     });
     crate::texevents::slot_written(handle);
 }
@@ -1962,6 +2035,70 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod placed_view_tests {
     use super::*;
+
+    #[test]
+    fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {
+        let base = 0x1234_0000;
+        for step in [32, 2048, 4096, 131072, 1048576] {
+            assert!(!std::ptr::eq(stripe(base), stripe(base + step)));
+        }
+        assert!(std::ptr::eq(stripe(base), stripe(base + 16)));
+    }
+
+    #[test]
+    fn descriptor_readers_wait_for_the_last_writer_and_resume_together() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        let slot = [VIEW_TAG, 17, 23, 1, 2, 3, 4, 5];
+        let handle = slot.as_ptr() as u64;
+        let a = writing(handle);
+        let b = writing(handle);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..6)
+                .map(|_| scope.spawn(move || read_record::<8>(handle)))
+                .collect();
+            let until = Instant::now() + Duration::from_secs(5);
+            let word = stripe(handle);
+            while word.load(Ordering::Acquire) & STRIPE_PARKED == 0 && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            let parked = word.load(Ordering::Acquire) & STRIPE_PARKED != 0;
+            drop(a);
+            let still_blocked = readers.iter().all(|r| !r.is_finished());
+            drop(b);
+            assert!(parked && still_blocked);
+            for reader in readers {
+                assert_eq!(reader.join().unwrap(), slot);
+            }
+        });
+    }
+
+    #[test]
+    fn completion_before_registration_does_not_leave_a_waiter() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let word = AtomicU64::new(STRIPE_DONE);
+        wait_for_writer(&word, 1);
+        assert_eq!(word.load(Ordering::Acquire), STRIPE_DONE);
+    }
+
+    #[test]
+    fn event_store_keeps_the_full_record_and_carried_entry() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        write_words_in_table(handle, 17, 23, Some([1, 2, 3, 4, 5]));
+        assert_eq!(read_record::<8>(handle), [VIEW_TAG, 17, 23, 1, 2, 3, 4, 5]);
+        write_words_in_table(handle, 31, 41, None);
+        assert_eq!(slot, [VIEW_TAG, 31, 41, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn descriptor_park_kill_switch_parses_zero_and_defaults_on() {
+        assert!(descriptor_park_setting(None));
+        assert!(descriptor_park_setting(Some("")));
+        assert!(descriptor_park_setting(Some("1")));
+        assert!(!descriptor_park_setting(Some("0")));
+        assert!(!descriptor_park_setting(Some(" 0 ")));
+    }
 
     #[test]
     fn normalization_keeps_address_and_buffer_fields() {

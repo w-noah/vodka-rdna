@@ -1,11 +1,12 @@
 //! Ultrawide and any-resolution support, built into VODKA.
 //!
-//! This is VI-Ultrawide v0.1.9 by outcome (<https://github.com/outcome/VI-Ultrawide>,
-//! commit 2368fc4), vendored as a library instead of a drop-in `dxgi.dll`:
-//! `options`, `patches`, `tiles` and `window` are its code, unchanged apart
-//! from where `uw-options.ini` lives ([`sys::dll_dir`] now returns the folder
-//! given to [`start`]) and the patcher skipping `vodka.exe`'s own image, and [`start_hosted`] taking VODKA's Ultrawide toggle and Resolution option. Its `dxgi.dll` proxy, Wine check and test pad are left
-//! out. Thanks to outcome for the mod.
+//! This is VI-Ultrawide v0.1.11 by outcome (<https://github.com/outcome/VI-Ultrawide>,
+//! commit b97f616), ported as a library instead of a drop-in `dxgi.dll`.
+//! VODKA supplies the options folder ([`sys::dll_dir`] returns the folder
+//! given to [`start`]), owns hosted memory capacities, and skips its own image
+//! in the patcher; [`start_hosted`] also takes VODKA's Ultrawide toggle and
+//! Resolution option. The upstream `dxgi.dll` proxy, Wine check and test pad
+//! are left out. Thanks to outcome for the mod.
 //!
 //! [`start`] reads (or creates) `uw-options.ini` in the given folder and
 //! starts the in-memory patcher, which waits for the title image to be mapped.
@@ -71,7 +72,7 @@ fn start_with(dir: PathBuf, game_dir: Option<PathBuf>, hosted: Option<(bool, Opt
     }
     patches::restore_exe();
     let o = match hosted {
-        Some((ini, res)) => options::hosted(ini.then(|| options::options_with(res.is_none())), res),
+        Some((ini, res)) => options::hosted(ini.then(|| options::options_for_hosted(res.is_none())), res),
         None => options::options(),
     };
     if o.disable_upscaling != options::DisableUpscaling::Off {
@@ -107,7 +108,8 @@ pub fn settle() -> bool {
 
 /// The size the UI is laid out at for a `res` output with the default
 /// `hud_scale` (4K proportions: at least 3840x2160 in both directions, so
-/// 3840x2400 at 16:10), which the Series S UI plane's target is sized to:
+/// 3840x2400 at 16:10, and 1% more where a size off 16:9 is that big already),
+/// which the Series S UI plane's target is sized to:
 /// VODKA's back-buffer budget for a [`start_hosted`] run makes room for it.
 pub fn ui_size(res: (u32, u32)) -> (u32, u32) {
     let o = options::Options {

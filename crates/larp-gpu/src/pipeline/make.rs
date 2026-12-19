@@ -109,7 +109,7 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
 
 /// Minimum free physical RAM and Windows commit headroom required to keep
 /// unseen `graphics_no_depth` PSOs resident in RAM (4 GiB in `Auto`, 1.5 GiB
-/// in `All`; `drawn`/bake/cull use 2 GiB in `Auto`/`Shadows`/`Drawn`).
+/// in `Force`; drawn/bake/cull use 2 GiB outside `Force`).
 const PRELOAD_UNSEEN_FLOOR_BYTES: u64 = 4 << 30;
 const PRELOAD_DRAWN_FLOOR_BYTES: u64 = 2 << 30;
 const PRELOAD_ALL_FLOOR_BYTES: u64 = 1536 << 20;
@@ -183,7 +183,10 @@ fn extra_retention(variant: bool) -> bool {
         return false;
     }
     static EXHAUSTED: AtomicBool = AtomicBool::new(false);
-    if EXHAUSTED.load(Ordering::Relaxed) { return false; }
+    // Extra retention must not bypass a card stop from either preload group.
+    if PRELOAD.card_stopped.load(Ordering::Relaxed) || EXHAUSTED.load(Ordering::Relaxed) {
+        return false;
+    }
     if !avail_memory_headroom().is_some_and(|(commit, physical)| commit.min(physical) >= PRELOAD_UNSEEN_FLOOR_BYTES) {
         if !EXHAUSTED.swap(true, Ordering::Relaxed) {
             tracing::info!("pipelines: stopped extra graphics retention at the 4 GiB memory floor");
@@ -193,67 +196,99 @@ fn extra_retention(variant: bool) -> bool {
     true
 }
 
-static PRELOAD_RAM_CHECKS: AtomicU64 = AtomicU64::new(0);
-static PRELOAD_UNSEEN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
-static PRELOAD_DRAWN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+// Drawn and unseen pipelines have different RAM floors. With a shared
+// counter, alternating requests can put every sample in the same group.
+struct PreloadGroup {
+    checks: AtomicU64,
+    exhausted: AtomicBool,
+}
+
+impl PreloadGroup {
+    const fn new() -> Self {
+        Self { checks: AtomicU64::new(0), exhausted: AtomicBool::new(false) }
+    }
+}
+
+struct PreloadChecks {
+    drawn: PreloadGroup,
+    unseen: PreloadGroup,
+    card_stopped: AtomicBool,
+}
+
+impl PreloadChecks {
+    const fn new() -> Self {
+        Self {
+            drawn: PreloadGroup::new(),
+            unseen: PreloadGroup::new(),
+            card_stopped: AtomicBool::new(false),
+        }
+    }
+
+    fn allows(
+        &self,
+        tier: u8,
+        floor: u64,
+        memory: impl FnOnce() -> Option<(u64, u64)>,
+        figures: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> bool {
+        let group = if tier == TIER_DRAWN { &self.drawn } else { &self.unseen };
+        if self.card_stopped.load(Ordering::Relaxed) || group.exhausted.load(Ordering::Relaxed) {
+            return false;
+        }
+        const SAMPLE_STRIDE: u64 = 32;
+        if group.checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+            let headroom = memory();
+            if !headroom_allows_preload(headroom, floor) {
+                if !group.exhausted.swap(true, Ordering::Relaxed) {
+                    let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
+                    tracing::info!(
+                        tier,
+                        floor_mb = floor >> 20,
+                        avail_commit_mb = commit_mb,
+                        avail_phys_mb = phys_mb,
+                        "pipelines: RAM headroom reached preload safety floor; remaining pipelines in this group will load on demand"
+                    );
+                }
+                return false;
+            }
+            let card = figures();
+            if !card_allows_preload(card) {
+                if !self.card_stopped.swap(true, Ordering::Relaxed) {
+                    let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+                    tracing::info!(
+                        tier,
+                        card_used_mb = used_mb,
+                        card_budget_mb = budget_mb,
+                        ceiling_mb = (budget_mb / 10) * PRELOAD_CARD_TENTHS,
+                        "pipelines: card memory reached the preload ceiling; the remaining preloads load on demand"
+                    );
+                }
+                return false;
+            }
+        }
+        true
+    }
+}
+
+static PRELOAD: PreloadChecks = PreloadChecks::new();
 static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
-/// The card's memory, not RAM, stopped the preload ([`card_allows_preload`]).
-static PRELOAD_CARD_STOPPED: AtomicBool = AtomicBool::new(false);
 
 fn preload_allowed_for(tier: u8) -> bool {
-    let mode = preload_no_depth_mode();
-    let Some(floor) = preload_floor_for(mode, tier) else {
+    let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
         return false;
     };
-    let exhausted = if tier == TIER_DRAWN {
-        &PRELOAD_DRAWN_EXHAUSTED
-    } else {
-        &PRELOAD_UNSEEN_EXHAUSTED
-    };
-    if exhausted.load(Ordering::Relaxed) {
+    let allowed = PRELOAD.allows(tier, floor, avail_memory_headroom, || {
+        crate::cardmem::figures().map(|f| (f.budget, f.used))
+    });
+    if !allowed {
         PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
-        return false;
     }
-    const SAMPLE_STRIDE: u64 = 32;
-    if PRELOAD_RAM_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
-        let headroom = avail_memory_headroom();
-        if !headroom_allows_preload(headroom, floor) {
-            if !exhausted.swap(true, Ordering::Relaxed) {
-                let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
-                tracing::info!(
-                    tier,
-                    floor_mb = floor >> 20,
-                    avail_commit_mb = commit_mb,
-                    avail_phys_mb = phys_mb,
-                    "pipelines: RAM headroom reached preload safety floor; remaining unseen graphics_no_depth PSOs will load on demand"
-                );
-            }
-            PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        let card = crate::cardmem::figures().map(|f| (f.budget, f.used));
-        if !card_allows_preload(card) {
-            PRELOAD_CARD_STOPPED.store(true, Ordering::Relaxed);
-            if !exhausted.swap(true, Ordering::Relaxed) {
-                let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
-                tracing::info!(
-                    tier,
-                    card_used_mb = used_mb,
-                    card_budget_mb = budget_mb,
-                    ceiling_mb = (budget_mb / 10) * PRELOAD_CARD_TENTHS,
-                    "pipelines: card memory reached the preload ceiling; the remaining preloads load on demand"
-                );
-            }
-            PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-    }
-    true
+    allowed
 }
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
-    shaders: Vec<Arc<Shader>>,
+    pub(super) shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
@@ -1296,7 +1331,7 @@ fn queue(p: &Arc<Pending>) {
 
 /// Lazy mode skips replay of the full creation list. Still prepare the
 /// pipelines a cutscene cannot afford to wait on during its first shots.
-fn lazy_pipelines() -> bool {
+pub(super) fn lazy_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_LAZY_PIPELINES")
@@ -1314,6 +1349,10 @@ fn prior_draws() -> &'static HashSet<String> {
 
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
     !lazy || compute || tier == TIER_DRAWN
+}
+
+pub(super) fn preload_for_offline(lazy: bool, compute: bool, drawn_or_critical: bool) -> bool {
+    preload_on_creation(lazy, compute, if drawn_or_critical { TIER_DRAWN } else { TIER_NONE })
 }
 
 /// Compute dispatches are synchronous. Deferring them to their first
@@ -1376,7 +1415,7 @@ fn listed() {
         // disk are passed over undescribed (`Pending::make`).
         super::manifest::load();
         let list = super::created::list();
-        let containers = super::created::containers();
+        let mut containers = super::created::containers();
         let with_variant = super::created::quads();
         let drawn_keys = prior_draws();
         let target_sets: HashSet<String> = list
@@ -1389,7 +1428,7 @@ fn listed() {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
-                .map(|(stage, hash)| containers.get(hash).map(|container| super::shader(stage, container)))
+                .map(|(stage, hash)| containers.get_mut(hash).map(|container| container.resolve(stage)))
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
@@ -1539,7 +1578,7 @@ fn progress() {
                         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
                         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
                         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
-                        preload_card_stopped = PRELOAD_CARD_STOPPED.load(Ordering::Relaxed),
+                        preload_card_stopped = PRELOAD.card_stopped.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     super::shed_dxil();
@@ -1703,7 +1742,8 @@ impl Queue {
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
-        if prev >= priority {
+        // A worker may have released the pipeline since queue() checked warmed.
+        if prev >= priority || (priority == QUEUED && p.warmed.load(Ordering::Relaxed)) {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
@@ -1972,7 +2012,7 @@ fn glass_safe_device(device: u32) -> bool {
 }
 
 /// Whether one of `shaders` is left out on an AMD card ([`left_out_on_amd`]).
-fn crashes_amd(shaders: &[Arc<Shader>]) -> bool {
+pub(super) fn crashes_amd(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| left_out_on_amd(&s.hash))
 }
 
@@ -2464,6 +2504,23 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
+    fn released_pipeline_skips_late_warmup_but_accepts_a_draw() {
+        let mut queue = Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&p, QUEUED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+
+        // A second producer passed queue()'s fast check before the worker released the pipeline.
+        assert!(!p.warmed.load(Ordering::Relaxed));
+        assert!(p.release_if_unasked());
+        assert_eq!(queue.push(&p, QUEUED), None);
+        assert!(queue.pop(0).is_none());
+
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+    }
+
+    #[test]
     fn selective_startup_keeps_blocking_dispatches_and_draw_history() {
         assert!(preload_on_creation(true, true, TIER_NONE));
         assert!(preload_on_creation(true, false, TIER_DRAWN));
@@ -2578,6 +2635,42 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn preload_groups_sample_independently() {
+        let checks = PreloadChecks::new();
+        let mut samples = [0; 2];
+        for _ in 0..64 {
+            for (i, tier) in [TIER_DRAWN, TIER_NO_DEPTH_SHADOW].into_iter().enumerate() {
+                let floor = preload_floor_for(PreloadNoDepthMode::Auto, tier).unwrap();
+                assert!(checks.allows(tier, floor, || {
+                    samples[i] += 1;
+                    None
+                }, || None));
+            }
+        }
+        assert_eq!(samples, [2, 2]);
+    }
+
+    #[test]
+    fn preload_ram_floor_stops_only_the_affected_group() {
+        let checks = PreloadChecks::new();
+        let allow = |tier, free| {
+            let floor = preload_floor_for(PreloadNoDepthMode::All, tier).unwrap();
+            checks.allows(tier, floor, || Some((free, free)), || None)
+        };
+        assert!(allow(TIER_DRAWN, 3 << 30));
+        assert!(!allow(TIER_NO_DEPTH_SHADOW, 3 << 30));
+        assert!(!allow(TIER_NO_DEPTH_OTHER, 8 << 30));
+        assert!(allow(TIER_DRAWN, 3 << 30));
+    }
+
+    #[test]
+    fn preload_card_stop_applies_to_both_groups() {
+        let checks = PreloadChecks::new();
+        assert!(!checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None, || Some((100, 61))));
+        assert!(!checks.allows(TIER_NO_DEPTH_SHADOW, PRELOAD_UNSEEN_FLOOR_BYTES, || None, || None));
     }
 
     #[test]

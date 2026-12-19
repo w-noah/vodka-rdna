@@ -1,0 +1,9 @@
+# The structure views a1b20bc47e3c9597.compute.hlsl traces (README "Ray tracing"):
+# k  root parameter  dword
+# view 0 (t248): the structure view at +0x60 of the table at root parameter 1 (console s[80:83],
+# s_load_dwordx4 at 0x780), sites 1 and 3; the translation's address words of that view are its
+# user data dwords 8 and 9, Other(257) and Other(258) at 1/24.
+0 1 24
+# view 1 (t249): the structure view at +0x20 of the same table (console s[76:79], 0x790), sites 2
+# and 4; user data dwords 10 and 11, Other(257) and Other(258) at 1/8.
+1 1 8

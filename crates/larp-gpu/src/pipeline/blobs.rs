@@ -439,6 +439,75 @@ fn disk_index(dir: &Path) -> &'static DiskIndex {
 /// for, until that is done; they stay on disk.
 static PACK: OnceLock<Option<Pack>> = OnceLock::new();
 
+thread_local! {
+    static OFFLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn offline_ready() -> anyhow::Result<()> {
+    anyhow::ensure!(dir().is_some(), "pipeline cache is not configured");
+    if let Some(pack) = pack() {
+        anyhow::ensure!(pack.writable(), "pipeline cache is owned by another process (read-only pack)");
+    }
+    Ok(())
+}
+
+pub(super) fn offline_call<T>(make: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) { OFFLINE.set(self.0); }
+    }
+    let _reset = Reset(OFFLINE.replace(true));
+    LAST_NAME.with(|name| *name.borrow_mut() = None);
+    let _ = super::samplers::take_run_own();
+    make()
+}
+
+fn persist_offline(name: &str, blob: &[u8]) -> anyhow::Result<()> {
+    anyhow::ensure!(!blob.is_empty(), "driver returned an empty pipeline blob");
+    if let Some(pack) = pack() {
+        put_offline(pack, name, blob)?;
+    } else {
+        let path = path_of(entries().ok_or_else(|| anyhow::anyhow!("no blob directory"))?, name);
+        persist_loose_offline(&path, blob)?;
+    }
+    Ok(())
+}
+
+fn put_offline(pack: &Pack, name: &str, blob: &[u8]) -> anyhow::Result<()> {
+    anyhow::ensure!(pack.writable(), "pipeline cache is read-only");
+    let key = blob_key(name).ok_or_else(|| anyhow::anyhow!("invalid pipeline cache key"))?;
+    pack.put(&key, blob)?;
+    Ok(())
+}
+
+fn persist_loose_offline(path: &Path, blob: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(path.parent().expect("blob parent"))?;
+    let seq = TMP_SEQ.fetch_add(1, Relaxed);
+    let tmp = path.with_extension(format!("{}.{seq}.offline", std::process::id()));
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&header(blob))?;
+        file.write_all(blob)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(tmp); }
+    result
+}
+
+pub(super) fn offline_finish<'a>(names: impl Iterator<Item = &'a str>) -> anyhow::Result<()> {
+    if let Some(pack) = pack() {
+        anyhow::ensure!(pack.writable(), "pipeline cache became read-only");
+        pack.flush()?;
+    }
+    for name in names {
+        anyhow::ensure!(matches!(read(name), Found::Blob(_)), "pipeline blob {name} was not persisted");
+    }
+    Ok(())
+}
+
 fn pack() -> Option<&'static Pack> {
     PACK.get_or_init(|| {
         if !crate::perf_flags::cache_pack() {
@@ -928,7 +997,7 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    if DIR.get().is_none() {
+    if DIR.get().is_none() || (OFFLINE.get() && super::samplers::run_own()) {
         return Ok(pso);
     }
     let asked = Instant::now();
@@ -941,6 +1010,17 @@ pub(crate) fn pipeline(
     });
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
+    if OFFLINE.get() {
+        let blob = blob.map_err(|e| {
+            tracing::error!(%e, name, "offline replay: GetCachedBlob failed");
+            e
+        })?;
+        persist_offline(name, &blob).map_err(|e| {
+            tracing::error!(%e, name, "offline replay: pipeline blob was not persisted");
+            windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+        })?;
+        return Ok(pso);
+    }
     match blob {
         Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
         Ok(_) => {
@@ -1426,8 +1506,185 @@ pub(crate) fn report() {
 }
 
 #[cfg(test)]
+mod offline_tests {
+    use super::*;
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            let seq = TMP_SEQ.fetch_add(1, Relaxed);
+            let path = PathBuf::from("target").join(format!("offline-blob-test-{}-{seq}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    const NAME: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    #[ignore = "explicit bounded D3D12 test; two isolated child processes, no gameplay host"]
+    fn offline_real_d3d12_cache_roundtrip() {
+        const CHILD_ROOT: &str = "VODKA_OFFLINE_TEST_ROOT";
+        const CHILD_MODE: &str = "VODKA_OFFLINE_TEST_MODE";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let mode = std::env::var(CHILD_MODE).unwrap();
+            let root = PathBuf::from(root);
+            assert!(!crate::host::on_wine(), "this bounded probe targets native D3D12");
+            let list = super::super::created::offline_list(&root).unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].shaders[0].0, "compute");
+
+            use larp_shader::native::{ComputeIo, StageIo};
+            let native = larp_shader::NativeProgram {
+                stage: larp_shader::HwStage::Cs, wave64: true, vgprs: 1,
+                layout: Vec::new(), used: Vec::new(),
+                io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [1, 1, 1] }),
+                code: 0xbf81_0000u32.to_le_bytes().to_vec(), // s_endpgm
+            };
+            let program = larp_shader::ir::build(&native.code, true, 1).unwrap();
+            let structured = larp_shader::structure::structure(&program).unwrap();
+            let resources = larp_shader::resource::track(&program, &[], native.stage, Some(&structured)).unwrap();
+            let io = larp_shader::io::raise(&program, &native).unwrap();
+            let container = larp_shader::Container {
+                digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[],
+            };
+            let shader = larp_shader::emit::emit(&container, &native, &program, &structured, &io, &resources).unwrap();
+            // Direct device creation bypasses gameplay's NVAPI profile, window,
+            // settings, and data/cache-directory initialization.
+            let mut device: Option<ID3D12Device> = None;
+            unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+            let device = device.unwrap();
+            assert!(shader.root_cbvs.is_empty() && shader.root_srvs.is_empty() && shader.root_uavs.is_empty());
+            assert!(shader.static_samplers.is_empty());
+            let params = [D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0, RegisterSpace: larp_shader::emit::USER_DATA_SPACE,
+                    Num32BitValues: shader.user_data_dwords().max(1),
+                }},
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            }];
+            let root_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: 1, pParameters: params.as_ptr(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    ..Default::default()
+                }},
+            };
+            let mut root_blob = None;
+            unsafe { D3D12SerializeVersionedRootSignature(&root_desc, &mut root_blob, None) }.unwrap();
+            let root_blob = root_blob.unwrap();
+            let root_bytes = unsafe { std::slice::from_raw_parts(root_blob.GetBufferPointer().cast::<u8>(), root_blob.GetBufferSize()) };
+            let root_signature: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, root_bytes) }.unwrap();
+            let name = name("compute", root_bytes, &[&shader.dxil], "");
+            use_pipeline_cache(root.clone());
+            offline_ready().unwrap();
+            let _pso = offline_call(|| pipeline(&name, "compute", |cached| {
+                if mode == "reuse" { assert!(cached.is_some(), "fresh process missed its persisted blob"); }
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root_signature) },
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.dxil.as_ptr().cast(), BytecodeLength: shader.dxil.len() },
+                    CachedPSO: cached.map_or_else(D3D12_CACHED_PIPELINE_STATE::default, |bytes| D3D12_CACHED_PIPELINE_STATE {
+                        pCachedBlob: bytes.as_ptr().cast(), CachedBlobSizeInBytes: bytes.len(),
+                    }),
+                    ..Default::default()
+                };
+                unsafe { device.CreateComputePipelineState(&desc) }
+            })).unwrap();
+            offline_finish(std::iter::once(name.as_str())).unwrap();
+            assert_eq!(MADE.load(Relaxed), u64::from(mode == "write"));
+            assert_eq!(LOADED.load(Relaxed), u64::from(mode == "reuse"));
+            println!("D3D12_CACHE {mode}: persisted blob {}", name);
+            return;
+        }
+
+        let dir = Dir::new();
+        let root = std::fs::canonicalize(&dir.0).unwrap();
+        let mut list = b"VICPSOS1".to_vec();
+        let body = [1u8, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        list.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        list.extend_from_slice(&body);
+        std::fs::write(root.join("created-pipelines.bin"), list).unwrap();
+        for mode in ["write", "reuse"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pipeline::blobs::offline_tests::offline_real_d3d12_cache_roundtrip",
+                    "--ignored", "--nocapture", "--test-threads=1"])
+                .env(CHILD_ROOT, &root).env(CHILD_MODE, mode).env("LARP_CACHE_PACK", "1")
+                .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+                .spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("bounded D3D12 {mode} child exceeded 60 seconds");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let output = child.wait_with_output().unwrap();
+            println!("{}", String::from_utf8_lossy(&output.stdout));
+            assert!(output.status.success(), "D3D12 {mode} failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
+    }
+
+    #[test]
+    fn offline_blob_survives_pack_flush_and_reopen() {
+        let dir = Dir::new();
+        {
+            let pack = Pack::open(&dir.0, "blobs").unwrap();
+            put_offline(&pack, NAME, b"driver cache payload").unwrap();
+            pack.flush().unwrap();
+        }
+        let reopened = Pack::open(&dir.0, "blobs").unwrap();
+        match reopened.get(&blob_key(NAME).unwrap()) {
+            PackFound::Entry(bytes) => assert_eq!(bytes, b"driver cache payload"),
+            _ => panic!("offline blob was not persisted"),
+        }
+    }
+
+    #[test]
+    fn offline_blob_refuses_a_pack_owned_by_another_writer() {
+        let dir = Dir::new();
+        let owner = Pack::open(&dir.0, "blobs").unwrap();
+        let readonly = Pack::open(&dir.0, "blobs").unwrap();
+        assert!(!readonly.writable());
+        assert!(put_offline(&readonly, NAME, b"must not disappear silently").is_err());
+        assert_eq!(owner.len(), 0);
+    }
+
+    #[test]
+    fn offline_loose_blob_is_whole_and_write_errors_propagate() {
+        let dir = Dir::new();
+        let path = dir.0.join("loose").join(NAME);
+        persist_loose_offline(&path, b"actual blob bytes").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(validated_payload(&bytes), Some(&b"actual blob bytes"[..]));
+        let blocked = dir.0.join("directory-not-a-blob");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(persist_loose_offline(&blocked, b"cannot replace directory").is_err());
+        assert!(!std::fs::read_dir(&dir.0).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|e| e == "offline")));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shader_correction_changes_only_blobs_using_that_shader() {
+        let graphics = |pixel: &[u8]| name("graphics", b"root", &[b"vertex", pixel], "state");
+        let before = [graphics(b"original"), graphics(b"other")];
+        let after = [graphics(b"corrected"), graphics(b"other")];
+        assert_ne!(before[0], after[0]);
+        assert_eq!(before[1], after[1]);
+        assert_ne!(after[0], name("graphics", b"new root", &[b"vertex", b"corrected"], "state"));
+        assert_ne!(after[0], name("graphics", b"root", &[b"vertex", b"corrected"], "new state"));
+    }
 
     #[test]
     fn scan_uses_metadata_and_load_validates_payload() -> std::io::Result<()> {

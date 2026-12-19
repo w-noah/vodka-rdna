@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.1.11
+
+### Added
+- `safezone_min_x` / `safezone_min_y`: lower the in-game Safe Zone slider floor independently per axis.
+
+### Fixed
+- At 2160-pixel-high non-16:9 sizes, lay out the UI 1% smaller so the pause-map cursor ring stays centred.
+
+## v0.1.10
+
+### Fixed
+- Leave resolution, HUD and menus to LarpCity when its own `resolution` setting is not `default`.
+- On LarpCity's Series S profile, fit the chosen output inside 1920x1080 without changing its aspect ratio.
+- Divert render targets to title memory only when the grown render-target heap reaches its 4 GB cap, avoiding invisible PengVIn Scaleform gradients and highlights at smaller sizes.
+
 ## v0.1.9
 
 ### Fixed

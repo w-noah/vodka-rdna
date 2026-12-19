@@ -448,6 +448,40 @@ pub struct RainHeightRange {
     pub range_at: usize,
 }
 
+/// The room of the record pool ([`RecordPool`]): where the title keeps its
+/// extent, laid out once behind the frame heaps of one memory region.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordRoom {
+    /// The call of the function that lays the frame heaps out; the pool is
+    /// made from the extent after it returns.
+    pub laid_out: CallSite,
+    /// Offsets in the image: the records' address (u64) and their size in
+    /// bytes (u32).
+    pub records: usize,
+    pub bytes: usize,
+    /// The region's address and its size in bytes (u64 each). The records
+    /// are the last thing the title puts in it.
+    pub region: usize,
+    pub region_size: usize,
+    /// The regions, by size in bytes, whose rest behind the records was
+    /// seen unused in play. The Series S and Series X profiles have the same:
+    /// 49,283,072, the records 37,748,736 into it.
+    pub seen: &'static [usize],
+    /// A record's size, and the most records the title's code is safe with:
+    /// the list of those given back in a frame (image+0x8F71F50, filled by
+    /// title+0xB4480) has this many places and no check. The pool itself
+    /// could have 131,071.
+    pub record: usize,
+    pub most: usize,
+    /// In the pool's allocator, behind its lock: `mov [rsi],eax` (the
+    /// record's index, to the caller) and `mov rax,rdi` (its address). With
+    /// no record left rdi is null here, and the record is written next.
+    pub taken: Function,
+    /// The index (u32) of the record that stands for none: made first, what
+    /// a set is created with, never given back.
+    pub none: usize,
+}
+
 /// Title functions the copy-back replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct CopyBackCalls {
@@ -1209,6 +1243,7 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    pub record_room: Option<RecordRoom>,
     pub speech: Option<Speech>,
     pub first_person: Option<FirstPerson>,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
@@ -1907,6 +1942,18 @@ const HOOKS: &[Hooks] = &[Hooks {
         draw_record_at: 0x60,
         draw_record: 92,
     }),
+    record_room: Some(RecordRoom {
+        laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
+        records: 0x77A_E2F8,
+        bytes: 0x77A_E300,
+        region: 0x77A_EB08,
+        region_size: 0x77A_EB18,
+        seen: &[49_283_072],
+        record: 48,
+        most: 40_000,
+        taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+        none: 0x6BA_7C30,
+    }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
         prepare: Function { rva: 0x200_E050, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38], rip_relative: &[] },
@@ -1927,6 +1974,23 @@ const HOOKS: &[Hooks] = &[Hooks {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+        native_prompt: Some(FirstPersonPrompt {
+            pre_toggle_call: 0x422_42BA,
+            pre_toggle_target: 0x20B_9640,
+            register_call: 0x422_426F,
+            register_target: 0x41_7E80,
+            allow_patch: 0x36C_A407,
+            postfx_call: 0x423_8A7D,
+            postfx_target: 0xB2_CB00,
+            prompt_manager: 0xA9B_3E18,
+            prompt_fired: 0x14_C9A0,
+            dominant_director: 0x98C_14E8,
+            gameplay_director: 0x99F_ECE8,
+            set_view_mode: 0x571_1080,
+            preferred_distance: 0x6D_E5D0,
+            apply_distance: 0x571_0FC0,
+            update_presets: 0x422_4500,
+        }),
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
@@ -2118,6 +2182,29 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+    pub native_prompt: Option<FirstPersonPrompt>,
+}
+
+/// Native camera-menu prompt and view-state hooks for this title image.
+/// Offsets from larpcity/larp first-person (via 0xAuro/NativeFirstPerson,
+/// GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPersonPrompt {
+    pub pre_toggle_call: usize,
+    pub pre_toggle_target: usize,
+    pub register_call: usize,
+    pub register_target: usize,
+    pub allow_patch: usize,
+    pub postfx_call: usize,
+    pub postfx_target: usize,
+    pub prompt_manager: usize,
+    pub prompt_fired: usize,
+    pub dominant_director: usize,
+    pub gameplay_director: usize,
+    pub set_view_mode: usize,
+    pub preferred_distance: usize,
+    pub apply_distance: usize,
+    pub update_presets: usize,
 }
 
 /// Dynamic weather progression and seasonal schedule fixes (`apps/larp`
@@ -2247,6 +2334,18 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_room_names_the_frame_heaps_layout() {
+        let room = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap().record_room.unwrap();
+        let [op, rel @ ..] = room.laid_out.bytes;
+        assert_eq!(op, 0xE8);
+        assert_eq!((room.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
+        // All records given back in one frame fit their list: a count and 40,000 places (0x27108 bytes a frame).
+        assert_eq!(8 + room.most * 4, 0x2_7108);
+        // And an index has 17 bits, all of them set is the end of the free list.
+        assert!(room.most < 0x1_FFFF);
+    }
 
     #[test]
     fn weather_hook_table_is_consistent() {

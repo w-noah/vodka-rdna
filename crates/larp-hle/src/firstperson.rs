@@ -1,15 +1,13 @@
-//! The title's first-person view, which no control of its reaches
-//! (`larp_game::hooks::FirstPerson`): the settings' `first_person`, its
-//! row of the menu, or F7.
+//! The title's first-person view: the settings' `first_person`, its menu
+//! row, F7, and, where supported, the native camera-menu prompt.
 //!
-//! The title's own test for that view is true when its view mode is 2; its
-//! camera selector then picks the first-person camera. While the option is
-//! on, the mode is kept at 2 from the selector's entry ([`selecting`]),
-//! which runs on the title's camera thread; switched off, the value found
-//! there is put back. A short black cut, as when the title changes view.
-//! The hook: `apps/larp` `hooks.rs` `first_person`.
+//! [`native`] uses the title's view-state update and prompt when available.
+//! Otherwise the camera selector holds mode 2 through [`selecting`], and
+//! restores the title's earlier mode when the setting is switched off.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+pub mod native;
 
 const FIRST_PERSON: u32 = 2;
 
@@ -18,8 +16,15 @@ static ON: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The option's value (`crate::settings`).
 pub fn set(on: bool) {
+    native::set_direct(on);
+}
+
+fn set_value(on: bool) {
     ON.store(on, Ordering::Release);
     larp_gpu::framewarp::set_first_person(on);
 }
@@ -58,6 +63,7 @@ mod tests {
 
     #[test]
     fn holds_first_person_and_gives_the_titles_mode_back() {
+        let _lock = TEST_LOCK.lock().unwrap();
         let mut mode = 1u32;
         // SAFETY: a u32 of the test's own.
         let mut select = || unsafe {

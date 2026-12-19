@@ -45,7 +45,9 @@ fn listed(root: &Path, mk: &str, var: &str) -> Vec<PathBuf> {
 
 fn main() {
     let root = std::env::var_os("LARP_OPUS_SRC").map(PathBuf::from).unwrap_or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("third-party").join("opus-1.5.2")
+        // Read when the script runs, not with env!(): see apps/larp/build.rs.
+        let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+        PathBuf::from(manifest).join("..").join("..").join("third-party").join("opus-1.5.2")
     });
     println!("cargo:rerun-if-env-changed=LARP_OPUS_SRC");
     println!("cargo:rerun-if-changed={}", root.display());

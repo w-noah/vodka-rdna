@@ -105,6 +105,7 @@ Section "Uninstall"
   RMDir "$INSTDIR\shader-replace"
   RMDir "$INSTDIR\scripts"
   RMDir "$INSTDIR\licenses"
+  RMDir "$INSTDIR\vodka-rdna-fix"
   RMDir "$INSTDIR"
 
   ; Clean registry entries

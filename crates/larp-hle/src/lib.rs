@@ -35,6 +35,7 @@ pub use larp_gpu::rr;
 pub use larp_gpu::rayregen;
 pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
+pub use larp_gpu::nr;
 pub use larp_gpu::xess;
 pub use larp_gpu::xefg;
 pub use larp_gpu::sharpen;

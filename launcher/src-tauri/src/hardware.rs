@@ -112,6 +112,17 @@ fn extract_reg_value(section: &str, name: &str) -> Option<String> {
     })
 }
 
+#[cfg(any(windows, test))]
+type DriverVersion = ((u32, u32, u32), String);
+
+#[cfg(any(windows, test))]
+fn newest(current: Option<DriverVersion>, candidate: DriverVersion) -> DriverVersion {
+    match current {
+        Some(previous) if previous.0 >= candidate.0 => previous,
+        _ => candidate,
+    }
+}
+
 /// Reads the installed AMD Adrenalin software version (e.g. `"26.11.2"`) from Windows registry.
 /// Prefers the display adapter subkey matching `gpu_name`, then any AMD display adapter subkey
 /// (highest version), then `HKLM\SOFTWARE\AMD\CN`.
@@ -120,8 +131,8 @@ pub fn detect_amd_driver(gpu_name: Option<&str>) -> Option<String> {
     const DISPLAY_CLASS: &str =
         r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
-    let mut matched: Option<String> = None;
-    let mut best_any: Option<((u32, u32, u32), String)> = None;
+    let mut matched = None;
+    let mut best_any = None;
 
     if let Some(output) = query_reg_output(&["query", DISPLAY_CLASS, "/s", "/v", "RadeonSoftwareVersion"]) {
         let mut current_key = String::new();
@@ -140,20 +151,15 @@ pub fn detect_amd_driver(gpu_name: Option<&str>) -> Option<String> {
                         && let Some(desc) = extract_reg_value(&desc_out, "DriverDesc")
                         && desc.eq_ignore_ascii_case(target_gpu)
                     {
-                        matched = Some(ver.clone());
+                        matched = Some(newest(matched, (parsed, ver.clone())));
                     }
-                    if best_any.as_ref().is_none_or(|(prev, _)| parsed > *prev) {
-                        best_any = Some((parsed, ver));
-                    }
+                    best_any = Some(newest(best_any, (parsed, ver)));
                 }
             }
         }
     }
 
-    if matched.is_some() {
-        return matched;
-    }
-    if let Some((_, ver)) = best_any {
+    if let Some((_, ver)) = matched.or(best_any) {
         return Some(ver);
     }
 
@@ -291,6 +297,14 @@ pub fn detect() -> Hardware {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn newest_driver_is_independent_of_registry_order() {
+        let newer = ((26, 11, 2), String::from("26.11.2"));
+        let older = ((26, 8, 1), String::from("26.8.1"));
+        assert_eq!(super::newest(Some(newer.clone()), older.clone()), newer);
+        assert_eq!(super::newest(Some(older), newer.clone()), newer);
+    }
+
     use super::is_rdna4;
 
     #[test]

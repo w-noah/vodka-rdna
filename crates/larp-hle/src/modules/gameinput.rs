@@ -80,6 +80,22 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
+fn map_face_buttons(buttons: u32, swap: bool) -> u32 {
+    if !swap {
+        return buttons;
+    }
+    let other = buttons & !(A | B | X | Y);
+    other | ((buttons & (A | X)) << 1) | ((buttons & (B | Y)) >> 1)
+}
+
+#[test]
+fn face_buttons_follow_controller_layout() {
+    for (input, swapped) in [(A, B), (B, A), (X, Y), (Y, X), (A | B | X, A | B | Y)] {
+        assert_eq!(map_face_buttons(input | UP, false), input | UP);
+        assert_eq!(map_face_buttons(input | UP, true), swapped | UP);
+    }
+}
+
 /// Host pad slots: what the host's source lists, joined into [`PAD`].
 const PADS: usize = 4;
 /// The title's devices: the gamepad, the keyboard.
@@ -891,6 +907,13 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
+        let mut pads = pads;
+        let swap = crate::settings::swap_face_buttons();
+        for (pad, is_ps) in pads.iter_mut().zip(ps_slots) {
+            if let Some(pad) = pad {
+                pad.buttons = map_face_buttons(pad.buttons, swap && !is_ps);
+            }
+        }
         let mut host_pad = merged(&pads);
         if let Some(ps) = hid_ps_pad {
             host_pad = with_keys(host_pad, &ps);
@@ -979,6 +1002,20 @@ impl State {
         };
         if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
+        }
+        // A key newly down on the map or a menu: the keyboard navigates, the
+        // map cursor no longer follows a mouse that moved before.
+        let held_before = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
+            Some(Value::Keys(was)) => was.as_slice(),
+            _ => &[],
+        };
+        let pressed: Vec<u8> = keys
+            .iter()
+            .map(|k| k.virtual_key)
+            .filter(|&vk| !held_before.iter().any(|k| k.virtual_key == vk))
+            .collect();
+        if !pressed.is_empty() {
+            menumouse::on_key_press(crate::mouselook::ui_mode(), &pressed);
         }
         let joined = with_keys(pad, &typed);
         if larp_tracy::ON {

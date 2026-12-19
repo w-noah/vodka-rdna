@@ -661,15 +661,18 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+use crate::host::mip_early::{Batch as UploadBatch, Ticket as UploadTicket};
+static OPS: Mutex<UploadBatch> = Mutex::new(UploadBatch::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
 /// What waits for the submission about to start, in order.
-pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+pub(crate) fn take() -> (Vec<Op>, UploadTicket) {
+    let batch = OPS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    crate::host::mip_early::prepare();
+    batch
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a

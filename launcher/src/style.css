@@ -2709,6 +2709,18 @@ dd {
   flex-shrink: 0;
 }
 
+.update-release-notes summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.update-release-notes div {
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .update-banner-track {
   height: 5px;
   width: 100%;
